@@ -15,6 +15,7 @@ ALLOWED_TRANSITIONS = {
     TransactionStatus.PENDING: {
         TransactionStatus.PROCESSING,
         TransactionStatus.COMPLETED,
+        TransactionStatus.FAILED,
         TransactionStatus.EXPIRED,
     },
     TransactionStatus.PROCESSING: {

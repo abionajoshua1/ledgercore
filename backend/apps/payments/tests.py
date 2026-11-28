@@ -46,7 +46,13 @@ from apps.payments.deposit_services import (
     InvalidDepositError,
     WalletNotFoundError,
     WalletInactiveError,
+    confirm_deposit,
+    DepositNotPendingError,
+    fail_deposit,
+    DepositError,
 )
+
+from apps.users.models import User
 
 class TransactionReferenceTests(SimpleTestCase):
 
@@ -74,7 +80,7 @@ class TransactionReferenceTests(SimpleTestCase):
         }
 
         self.assertEqual(len(references), 10)
-        
+
 class CreateTransactionTests(TestCase):
 
     @patch("apps.payments.services.Transaction.objects.create")
@@ -170,7 +176,7 @@ class CreateTransactionTests(TestCase):
             ).count(),
             1,
         )
-        
+
 
 class TransferCurrencyValidationTests(TransactionTestCase):
 
@@ -208,7 +214,7 @@ class TransferCurrencyValidationTests(TransactionTestCase):
             user=self.recipient,
             currency=self.ngn,
         )
-        
+
         configure_wallet_transfer_limits(
             wallet=self.source_wallet,
             max_transaction_amount=50000,
@@ -311,14 +317,14 @@ class TransferCurrencyValidationTests(TransactionTestCase):
                 idempotency_key="currency-reuse-key",
                 path="/v1/transfers",
             )
-            
+
     def test_rejects_transfer_above_maximum_transaction_amount(self):
         with self.assertRaises(TransferLimitExceededError):
             validate_transfer_limits(
                 source_wallet=self.source_wallet,
                 amount=50001,
             )
-            
+
     def test_rejects_transfer_exceeding_daily_amount_limit(self):
         previous_transfer = create_transaction(
             type=OperationType.TRANSFER,
@@ -334,7 +340,7 @@ class TransferCurrencyValidationTests(TransactionTestCase):
                 source_wallet=self.source_wallet,
                 amount=25000,
             )
-            
+
     def test_rejects_transfer_exceeding_daily_transaction_limit(self):
         for _ in range(10):
             create_transaction(
@@ -351,7 +357,7 @@ class TransferCurrencyValidationTests(TransactionTestCase):
                 source_wallet=self.source_wallet,
                 amount=1000,
             )
-            
+
     def test_rejects_transfer_when_limits_are_not_configured(self):
         self.source_wallet.transfer_limits.delete()
 
@@ -360,7 +366,7 @@ class TransferCurrencyValidationTests(TransactionTestCase):
                 source_wallet=self.source_wallet,
                 amount=1000,
             )
-            
+
     def test_execute_transfer_rejects_amount_above_configured_limit(self):
         configure_wallet_transfer_limits(
             wallet=self.source_wallet,
@@ -422,7 +428,7 @@ class TransferCurrencyValidationTests(TransactionTestCase):
             ).count(),
             0,
         )
-        
+
     def test_concurrent_transfers_cannot_double_spend_wallet_balance(self):
         settlement_account = LedgerAccount.objects.create(
             account_code="SETTLEMENT-CONCURRENT",
@@ -533,7 +539,7 @@ class TransferCurrencyValidationTests(TransactionTestCase):
             get_wallet_balance(wallet=self.destination_wallet),
             7000,
         )
-        
+
     def test_opposing_concurrent_transfers_complete_without_deadlock(self):
         configure_wallet_transfer_limits(
             wallet=self.destination_wallet,
@@ -656,7 +662,7 @@ class TransferCurrencyValidationTests(TransactionTestCase):
             ).count(),
             2,
         )
-        
+
     @patch(
         "apps.payments.transfer_services.create_journal_entry",
         side_effect=RuntimeError("Simulated journal posting failure"),
@@ -736,7 +742,7 @@ class TransferCurrencyValidationTests(TransactionTestCase):
             get_wallet_balance(wallet=self.destination_wallet),
             initial_destination_balance,
         )
-        
+
     @patch(
         "apps.payments.transfer_services.IdempotencyKey.save",
         side_effect=RuntimeError("Simulated idempotency completion failure"),
@@ -820,7 +826,7 @@ class TransferCurrencyValidationTests(TransactionTestCase):
             get_wallet_balance(wallet=self.destination_wallet),
             initial_destination_balance,
         )
-        
+
     def test_successful_transfer_creates_one_outbox_event(self):
         settlement_account = LedgerAccount.objects.create(
             account_code="SETTLEMENT001",
@@ -879,7 +885,7 @@ class TransferCurrencyValidationTests(TransactionTestCase):
             event.payload["journal_entry_id"],
             response_body["journal_entry_id"],
         )
-        
+
     def test_idempotent_replay_does_not_create_duplicate_outbox_event(self):
         settlement_account = LedgerAccount.objects.create(
             account_code="SETTLEMENT002",
@@ -929,7 +935,7 @@ class TransferCurrencyValidationTests(TransactionTestCase):
         self.assertTrue(second_result[2])
 
         self.assertEqual(OutboxEvent.objects.count(), 1)
-        
+
     def test_outbox_creation_failure_rolls_back_transfer(self):
         settlement_account = LedgerAccount.objects.create(
             account_code="SETTLEMENT003",
@@ -1007,7 +1013,7 @@ class TransferCurrencyValidationTests(TransactionTestCase):
                 key="outbox-failure-001",
             ).exists()
         )
-        
+
     def test_successful_transfer_creates_one_audit_event(self):
         settlement_account = LedgerAccount.objects.create(
             account_code="SETTLEMENT-NGN",
@@ -1063,7 +1069,7 @@ class TransferCurrencyValidationTests(TransactionTestCase):
         self.assertEqual(audit_event.actor, self.sender)
         self.assertEqual(audit_event.detail["resource_id"], response_body["id"])
         self.assertEqual(audit_event.detail["amount"], 5000)
-        
+
     def test_idempotent_replay_does_not_create_duplicate_audit_event(self):
         settlement_account = LedgerAccount.objects.create(
             account_code="SETTLEMENT-NGN",
@@ -1120,7 +1126,7 @@ class TransferCurrencyValidationTests(TransactionTestCase):
         self.assertTrue(second_result[2])
         self.assertEqual(first_result[1], second_result[1])
         self.assertEqual(AuditEvent.objects.count(), 1)
-        
+
     def test_audit_failure_rolls_back_transfer(self):
         settlement_account = LedgerAccount.objects.create(
             account_code="SETTLEMENT-NGN",
@@ -1205,7 +1211,7 @@ class TransferCurrencyValidationTests(TransactionTestCase):
                 key="audit-failure-001",
             ).exists()
         )
-        
+
 class DepositInitiationTests(TestCase):
 
     def setUp(self):
@@ -1349,3 +1355,304 @@ class DepositInitiationTests(TestCase):
                 idempotency_key="deposit-inactive-001",
                 path="/v1/deposits",
             )
+
+
+class DepositConfirmationTests(TestCase):
+
+    def setUp(self):
+        User = get_user_model()
+
+        self.user = User.objects.create_user(
+            username="deposit_confirmation_user",
+            password="test-password",
+        )
+
+        self.ngn = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        self.wallet = create_wallet(
+            user=self.user,
+            currency=self.ngn,
+        )
+
+        self.settlement_account = LedgerAccount.objects.create(
+            account_code="SETTLEMENT-CONFIRM-NGN",
+            account_name="NGN Settlement Account",
+            account_type=AccountType.ASSET,
+            currency=self.ngn,
+            is_system=True,
+            is_active=True,
+        )
+
+    def create_pending_deposit(self):
+        _, response, _ = initiate_deposit(
+            user=self.user,
+            wallet_id=self.wallet.id,
+            amount=15000,
+            currency="NGN",
+            idempotency_key="deposit-confirmation-001",
+            path="/v1/deposits",
+        )
+
+        return Transaction.objects.get(id=response["id"])
+
+    def test_confirms_deposit_and_creates_journal_entry(self):
+        deposit = self.create_pending_deposit()
+
+        confirmed_deposit, journal_entry = confirm_deposit(
+            transaction_id=deposit.id,
+        )
+
+        confirmed_deposit.refresh_from_db()
+
+        self.assertEqual(
+            confirmed_deposit.status,
+            TransactionStatus.COMPLETED,
+        )
+
+        self.assertEqual(
+            journal_entry.transaction,
+            deposit,
+        )
+
+        self.assertEqual(
+            JournalEntry.objects.filter(
+                transaction=deposit,
+            ).count(),
+            1,
+        )
+
+    def test_posts_correct_debit_and_credit_lines(self):
+        deposit = self.create_pending_deposit()
+
+        _, journal_entry = confirm_deposit(
+            transaction_id=deposit.id,
+        )
+
+        lines = JournalLine.objects.filter(
+            entry=journal_entry,
+        )
+
+        self.assertEqual(lines.count(), 2)
+
+        debit_line = lines.get(
+            account=self.settlement_account,
+        )
+
+        credit_line = lines.get(
+            account=self.wallet.ledger_account,
+        )
+
+        self.assertEqual(
+            debit_line.direction,
+            EntryDirection.DEBIT,
+        )
+
+        self.assertEqual(
+            credit_line.direction,
+            EntryDirection.CREDIT,
+        )
+
+        self.assertEqual(debit_line.amount, 15000)
+        self.assertEqual(credit_line.amount, 15000)
+
+    def test_rejects_duplicate_confirmation(self):
+        deposit = self.create_pending_deposit()
+
+        confirm_deposit(transaction_id=deposit.id)
+
+        with self.assertRaises(DepositNotPendingError):
+            confirm_deposit(transaction_id=deposit.id)
+
+        self.assertEqual(
+            JournalEntry.objects.filter(
+                transaction=deposit,
+            ).count(),
+            1,
+        )
+
+    def test_rejects_non_deposit_transaction(self):
+        withdrawal = create_transaction(
+            type=OperationType.WITHDRAWAL,
+            amount=15000,
+            currency=self.ngn,
+            source_wallet=self.wallet,
+        )
+
+        with self.assertRaises(InvalidDepositError):
+            confirm_deposit(transaction_id=withdrawal.id)
+
+        withdrawal.refresh_from_db()
+
+        self.assertEqual(
+            withdrawal.status,
+            TransactionStatus.PENDING,
+        )
+
+    @patch(
+        "apps.payments.deposit_services.create_journal_entry",
+        side_effect=RuntimeError("Simulated posting failure"),
+    )
+    def test_posting_failure_leaves_deposit_pending(self, mocked_create):
+        deposit = self.create_pending_deposit()
+
+        with self.assertRaises(RuntimeError):
+            confirm_deposit(transaction_id=deposit.id)
+
+        deposit.refresh_from_db()
+
+        self.assertEqual(
+            deposit.status,
+            TransactionStatus.PENDING,
+        )
+
+        self.assertEqual(
+            JournalEntry.objects.filter(
+                transaction=deposit,
+            ).count(),
+            0,
+        )
+
+        mocked_create.assert_called_once()
+
+
+class DepositFailureTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="deposit_failure_user",
+            password="testpassword123",
+        )
+
+        self.currency = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        self.wallet = create_wallet(
+            user=self.user,
+            currency=self.currency,
+        )
+
+        self.settlement_account = LedgerAccount.objects.create(
+            account_code="SETTLEMENT-FAIL-NGN",
+            account_name="Settlement Account",
+            account_type=AccountType.ASSET,
+            currency=self.currency,
+            is_system=True,
+            is_active=True,
+        )
+
+    def create_pending_deposit(self):
+        _, response, _ = initiate_deposit(
+            user=self.user,
+            wallet_id=self.wallet.id,
+            amount=50000,
+            currency="NGN",
+            idempotency_key="deposit-failure-key",
+            path="/v1/deposits",
+        )
+
+        return Transaction.objects.get(id=response["id"])
+
+    def test_definitive_failure_marks_deposit_failed(self):
+        deposit = self.create_pending_deposit()
+
+        failed_deposit = fail_deposit(
+            transaction_id=deposit.id,
+        )
+
+        self.assertEqual(
+            failed_deposit.status,
+            TransactionStatus.FAILED,
+        )
+
+    def test_failed_deposit_creates_no_journal_entry(self):
+        deposit = self.create_pending_deposit()
+
+        fail_deposit(
+            transaction_id=deposit.id,
+        )
+
+        self.assertFalse(
+            JournalEntry.objects.filter(
+                transaction=deposit,
+            ).exists()
+        )
+
+    def test_non_deposit_transaction_is_rejected(self):
+        transaction_record = Transaction.objects.create(
+            reference="TXN-FAIL-TEST",
+            type=OperationType.WITHDRAWAL,
+            status=TransactionStatus.PENDING,
+            amount=50000,
+            currency=self.currency,
+            source_wallet=self.wallet,
+        )
+
+        with self.assertRaises(DepositError):
+            fail_deposit(
+                transaction_id=transaction_record.id,
+            )
+
+        transaction_record.refresh_from_db()
+
+        self.assertEqual(
+            transaction_record.status,
+            TransactionStatus.PENDING,
+        )
+
+    def test_completed_deposit_cannot_be_failed(self):
+        deposit = self.create_pending_deposit()
+
+        confirm_deposit(
+            transaction_id=deposit.id,
+        )
+
+        with self.assertRaises(DepositNotPendingError):
+            fail_deposit(
+                transaction_id=deposit.id,
+            )
+
+        deposit.refresh_from_db()
+
+        self.assertEqual(
+            deposit.status,
+            TransactionStatus.COMPLETED,
+        )
+
+        self.assertEqual(
+            JournalEntry.objects.filter(
+                transaction=deposit,
+            ).count(),
+            1,
+        )
+
+    def test_already_failed_deposit_cannot_be_failed_again(self):
+        deposit = self.create_pending_deposit()
+
+        fail_deposit(
+            transaction_id=deposit.id,
+        )
+
+        with self.assertRaises(DepositNotPendingError):
+            fail_deposit(
+                transaction_id=deposit.id,
+            )
+
+        deposit.refresh_from_db()
+
+        self.assertEqual(
+            deposit.status,
+            TransactionStatus.FAILED,
+        )
+
+        self.assertEqual(
+            JournalEntry.objects.filter(
+                transaction=deposit,
+            ).count(),
+            0,
+        )

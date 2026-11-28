@@ -69,7 +69,7 @@ class TransactionStatusTransitionTests(TestCase):
             transition_transaction(
                 self.transaction.id,
                 TransactionStatus.PENDING,
-                TransactionStatus.FAILED,
+                TransactionStatus.REVERSED,
             )
 
         self.transaction.refresh_from_db()

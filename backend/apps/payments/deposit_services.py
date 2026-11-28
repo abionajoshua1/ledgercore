@@ -4,7 +4,17 @@ import string
 
 from django.db import IntegrityError, transaction
 
-from apps.accounting.models import OperationType
+from apps.accounting.models import (
+    AccountType,
+    EntryDirection,
+    LedgerAccount,
+    OperationType,
+)
+from apps.accounting.services import create_journal_entry
+from apps.payments.models import Transaction, TransactionStatus
+from apps.payments.transaction_services import (
+    transition_transaction,
+)
 from apps.audit.services import create_audit_event
 from apps.idempotency.models import IdempotencyKey
 from apps.idempotency.services import (
@@ -32,6 +42,30 @@ class WalletInactiveError(DepositError):
 class InvalidDepositError(DepositError):
     pass
 
+class DepositNotPendingError(DepositError):
+    pass
+
+
+class SettlementAccountError(DepositError):
+    pass
+
+def get_settlement_account(*, currency):
+    accounts = list(
+        LedgerAccount.objects.filter(
+            currency=currency,
+            account_type=AccountType.ASSET,
+            is_system=True,
+            is_active=True,
+        )[:2]
+    )
+
+    if len(accounts) != 1:
+        raise SettlementAccountError(
+            "Exactly one active system settlement account "
+            "must exist for this currency."
+        )
+
+    return accounts[0]
 
 def generate_provider_reference():
     alphabet = string.ascii_uppercase + string.digits
@@ -240,3 +274,89 @@ def initiate_deposit(
     )
 
     return 202, response_body, False
+
+@transaction.atomic
+def confirm_deposit(*, transaction_id):
+    deposit = (
+        Transaction.objects
+        .select_for_update(of=("self",))
+        .select_related(
+            "currency",
+            "destination_wallet",
+            "destination_wallet__ledger_account",
+        )
+        .filter(pk=transaction_id)
+        .first()
+    )
+
+    if deposit is None:
+        raise Transaction.DoesNotExist(
+            "Deposit transaction not found."
+        )
+
+    if deposit.type != OperationType.DEPOSIT:
+        raise InvalidDepositError(
+            "Transaction is not a deposit."
+        )
+
+    if deposit.status != TransactionStatus.PENDING:
+        raise DepositNotPendingError(
+            "Deposit is not pending confirmation."
+        )
+
+    settlement_account = get_settlement_account(
+        currency=deposit.currency,
+    )
+
+    journal_entry = create_journal_entry(
+        reference=deposit.reference,
+        operation_type=OperationType.DEPOSIT,
+        currency=deposit.currency,
+        description=f"Deposit confirmation {deposit.reference}",
+        transaction_record=deposit,
+        lines=[
+            {
+                "account": settlement_account,
+                "direction": EntryDirection.DEBIT,
+                "amount": deposit.amount,
+            },
+            {
+                "account": deposit.destination_wallet.ledger_account,
+                "direction": EntryDirection.CREDIT,
+                "amount": deposit.amount,
+            },
+        ],
+    )
+
+    deposit = transition_transaction(
+        transaction_id=deposit.id,
+        expected_status=TransactionStatus.PENDING,
+        new_status=TransactionStatus.COMPLETED,
+    )
+
+    return deposit, journal_entry
+
+@transaction.atomic
+def fail_deposit(*, transaction_id):
+    deposit = (
+        Transaction.objects
+        .select_for_update(of=("self",))
+        .select_related("currency", "destination_wallet")
+        .get(id=transaction_id)
+    )
+
+    if deposit.type != OperationType.DEPOSIT:
+        raise DepositError("Transaction is not a deposit.")
+
+    if deposit.status != TransactionStatus.PENDING:
+        raise DepositNotPendingError(
+            "Deposit is no longer pending."
+        )
+
+    deposit = transition_transaction(
+        deposit.id,
+        TransactionStatus.PENDING,
+        TransactionStatus.FAILED,
+    )
+
+    return deposit
