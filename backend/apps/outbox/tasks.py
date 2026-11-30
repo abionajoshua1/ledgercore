@@ -7,7 +7,10 @@ from apps.outbox.models import OutboxEvent
 logger = logging.getLogger(__name__)
 
 
-@shared_task
+@shared_task(
+    acks_late = True,
+    reject_on_worker_lost = True,
+)
 def process_outbox_event(event_id):
     event = OutboxEvent.objects.get(pk=event_id)
 
