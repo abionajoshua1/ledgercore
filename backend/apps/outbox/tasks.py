@@ -23,8 +23,17 @@ def process_outbox_event(event_id):
         },
     )
     
-@shared_task
-def publish_outbox_events():
-    from apps.outbox.services import publish_pending_events
+@shared_task(
+    acks_late=True,
+    reject_on_worker_lost=True,
+)
+def process_outbox_event(event_id):
+    event = OutboxEvent.objects.get(pk=event_id)
 
-    return publish_pending_events()
+    logger.info(
+        "Outbox event received",
+        extra={
+            "event_id": event.id,
+            "event_type": event.event_type,
+        },
+    )

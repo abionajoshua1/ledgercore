@@ -1,58 +1,54 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from unittest.mock import patch
 
-from django.db import IntegrityError, transaction
-from django.test import SimpleTestCase, TestCase
-
-from apps.accounting.models import Currency, OperationType, JournalEntry, JournalLine
-from apps.payments.models import Transaction, TransactionStatus
-from apps.payments.references import generate_transaction_reference
-from apps.payments.services import create_transaction
-
 from django.contrib.auth import get_user_model
-from django.test import TransactionTestCase
+from django.db import IntegrityError, close_old_connections, transaction
+from django.test import SimpleTestCase, TestCase, TransactionTestCase
 
 from apps.accounting.models import (
     AccountType,
     Currency,
     EntryDirection,
+    JournalEntry,
+    JournalLine,
     LedgerAccount,
     OperationType,
 )
 from apps.accounting.services import create_journal_entry
+from apps.audit.models import AuditEvent
+from apps.idempotency.models import IdempotencyKey
 from apps.idempotency.services import IdempotencyKeyReuseError
+from apps.outbox.models import OutboxEvent
+from apps.payments.deposit_services import (
+    DepositError,
+    DepositNotPendingError,
+    InvalidDepositError,
+    WalletInactiveError,
+    WalletNotFoundError,
+    confirm_deposit,
+    fail_deposit,
+    initiate_deposit,
+)
+from apps.payments.models import Transaction, TransactionStatus
+from apps.payments.references import generate_transaction_reference
+from apps.payments.services import create_transaction
 from apps.payments.transfer_services import (
+    InsufficientFundsError,
     InvalidTransferError,
-    execute_transfer,
-    lock_and_validate_wallets,
     TransferLimitExceededError,
     TransferLimitNotConfiguredError,
+    execute_transfer,
+    lock_and_validate_wallets,
     validate_transfer_limits,
-    InsufficientFundsError,
-    validate_transfer_funds,
 )
-from apps.wallets.services import create_wallet, configure_wallet_transfer_limits, get_wallet_balance
-
-from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
-
-from django.db import close_old_connections
-from apps.idempotency.models import IdempotencyKey
-
-from apps.outbox.models import OutboxEvent
-from apps.audit.models import AuditEvent
-
-from apps.payments.deposit_services import (
-    initiate_deposit,
-    InvalidDepositError,
-    WalletNotFoundError,
-    WalletInactiveError,
-    confirm_deposit,
-    DepositNotPendingError,
-    fail_deposit,
-    DepositError,
-)
-
 from apps.users.models import User
+from apps.wallets.services import (
+    configure_wallet_transfer_limits,
+    create_wallet,
+    get_wallet_balance,
+)
+
 
 class TransactionReferenceTests(SimpleTestCase):
 
@@ -235,14 +231,13 @@ class TransferCurrencyValidationTests(TransactionTestCase):
         self.assertEqual(destination, self.destination_wallet)
 
     def test_rejects_request_currency_that_does_not_match_wallets(self):
-        with self.assertRaises(InvalidTransferError):
-            with transaction.atomic():
-                lock_and_validate_wallets(
-                    user=self.sender,
-                    source_wallet_id=self.source_wallet.id,
-                    destination_wallet_id=self.destination_wallet.id,
-                    currency_code="USD",
-                )
+        with self.assertRaises(InvalidTransferError), transaction.atomic():
+            lock_and_validate_wallets(
+                user=self.sender,
+                source_wallet_id=self.source_wallet.id,
+                destination_wallet_id=self.destination_wallet.id,
+                currency_code="USD",
+            )
 
     def test_rejects_invalid_currency_code(self):
         with self.assertRaises(InvalidTransferError):
@@ -326,7 +321,7 @@ class TransferCurrencyValidationTests(TransactionTestCase):
             )
 
     def test_rejects_transfer_exceeding_daily_amount_limit(self):
-        previous_transfer = create_transaction(
+        create_transaction(
             type=OperationType.TRANSFER,
             status="COMPLETED",
             amount=180000,
@@ -481,7 +476,7 @@ class TransferCurrencyValidationTests(TransactionTestCase):
                 barrier.wait(timeout=10)
 
                 try:
-                    status, response, replayed = execute_transfer(
+                    status, _, replayed = execute_transfer(
                         user=user,
                         source_wallet_id=source_wallet_id,
                         destination_wallet_id=destination_wallet_id,
@@ -603,7 +598,7 @@ class TransferCurrencyValidationTests(TransactionTestCase):
 
                 barrier.wait(timeout=10)
 
-                status, response, replayed = execute_transfer(
+                status, _, replayed = execute_transfer(
                     user=user,
                     source_wallet_id=source_wallet_id,
                     destination_wallet_id=destination_wallet_id,
@@ -974,18 +969,17 @@ class TransferCurrencyValidationTests(TransactionTestCase):
         with patch(
             "apps.payments.transfer_services.create_outbox_event",
             side_effect=RuntimeError("Outbox failure"),
-        ):
-            with self.assertRaises(RuntimeError):
-                execute_transfer(
-                    user=self.sender,
-                    source_wallet_id=self.source_wallet.id,
-                    destination_wallet_id=self.destination_wallet.id,
-                    amount=5000,
-                    currency="NGN",
-                    idempotency_key="outbox-failure-001",
-                    path="/v1/transfers",
-                    request_id="test-request-003",
-                )
+        ), self.assertRaises(RuntimeError):
+            execute_transfer(
+                user=self.sender,
+                source_wallet_id=self.source_wallet.id,
+                destination_wallet_id=self.destination_wallet.id,
+                amount=5000,
+                currency="NGN",
+                idempotency_key="outbox-failure-001",
+                path="/v1/transfers",
+                request_id="test-request-003",
+            )
 
         self.assertFalse(
             Transaction.objects.filter(
@@ -1173,17 +1167,16 @@ class TransferCurrencyValidationTests(TransactionTestCase):
         with patch(
             "apps.payments.transfer_services.create_audit_event",
             side_effect=RuntimeError("Audit storage unavailable"),
-        ):
-            with self.assertRaises(RuntimeError):
-                execute_transfer(
-                    user=self.sender,
-                    source_wallet_id=self.source_wallet.id,
-                    destination_wallet_id=self.destination_wallet.id,
-                    amount=5000,
-                    currency="NGN",
-                    idempotency_key="audit-failure-001",
-                    path="/v1/transfers",
-                )
+        ), self.assertRaises(RuntimeError):
+            execute_transfer(
+                user=self.sender,
+                source_wallet_id=self.source_wallet.id,
+                destination_wallet_id=self.destination_wallet.id,
+                amount=5000,
+                currency="NGN",
+                idempotency_key="audit-failure-001",
+                path="/v1/transfers",
+            )
 
         self.assertEqual(
             Transaction.objects.count(),

@@ -6,6 +6,8 @@ from apps.outbox.tasks import process_outbox_event
 
 BATCH_SIZE = 100
 
+def dispatch_outbox_event(event_id):
+    process_outbox_event.delay(event_id)
 
 def create_outbox_event(*, event_type, payload):
     return OutboxEvent.objects.create(
@@ -26,7 +28,7 @@ def publish_pending_events():
         )
 
         for event in events:
-            process_outbox_event.delay(event.id)
+            dispatch_outbox_event(event.id)
 
             event.published_at = timezone.now()
             event.save(update_fields=["published_at"])

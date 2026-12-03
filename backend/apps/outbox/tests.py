@@ -7,7 +7,7 @@ from apps.outbox.services import publish_pending_events
 
 
 class PublishPendingEventsTests(TestCase):
-    @patch("apps.outbox.services.process_outbox_event.delay")
+    @patch("apps.outbox.services.dispatch_outbox_event")
     def test_publishes_unpublished_events(self, mock_delay):
         event = OutboxEvent.objects.create(
             event_type="deposit_requested",
@@ -22,7 +22,7 @@ class PublishPendingEventsTests(TestCase):
         event.refresh_from_db()
         self.assertIsNotNone(event.published_at)
 
-    @patch("apps.outbox.services.process_outbox_event.delay")
+    @patch("apps.outbox.services.dispatch_outbox_event")
     def test_does_not_publish_already_published_events(self, mock_delay):
         event = OutboxEvent.objects.create(
             event_type="deposit_requested",
@@ -35,7 +35,7 @@ class PublishPendingEventsTests(TestCase):
         self.assertEqual(published_count, 0)
         mock_delay.assert_not_called()
 
-    @patch("apps.outbox.services.process_outbox_event.delay")
+    @patch("apps.outbox.services.dispatch_outbox_event")
     def test_does_not_mark_event_published_when_broker_dispatch_fails(
         self, mock_delay
     ):

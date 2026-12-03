@@ -1,5 +1,7 @@
 from django.db import transaction
 
+from apps.accounting.models import EntryDirection, OperationType
+from apps.accounting.services import create_journal_entry
 from apps.audit.services import create_audit_event
 from apps.idempotency.models import IdempotencyKey
 from apps.idempotency.services import (
@@ -7,8 +9,10 @@ from apps.idempotency.services import (
     generate_request_hash,
 )
 from apps.outbox.services import create_outbox_event
-from apps.accounting.models import OperationType
+from apps.payments.deposit_services import get_settlement_account
+from apps.payments.models import Transaction, TransactionStatus
 from apps.payments.services import create_transaction
+from apps.payments.transaction_services import transition_transaction
 from apps.wallets.models import Hold, Wallet
 from apps.wallets.services import get_wallet_available_balance
 
@@ -218,3 +222,202 @@ def initiate_withdrawal(
     )
 
     return response_body, False
+
+class WithdrawalNotSettleableError(WithdrawalError):
+    pass
+
+
+class WithdrawalHoldError(WithdrawalError):
+    pass
+
+
+SETTLEABLE_STATUSES = {
+    TransactionStatus.PENDING,
+    TransactionStatus.PROCESSING,
+    TransactionStatus.UNKNOWN,
+}
+
+
+def lock_withdrawal_and_hold(*, transaction_id):
+    # First retrieve the wallet ID so we can acquire locks
+    # in wallet -> transaction -> hold order.
+    initial = (
+        Transaction.objects
+        .filter(pk=transaction_id)
+        .values("type", "source_wallet_id")
+        .first()
+    )
+
+    if initial is None:
+        raise Transaction.DoesNotExist(
+            "Withdrawal transaction not found."
+        )
+
+    if initial["type"] != OperationType.WITHDRAWAL:
+        raise WithdrawalError(
+            "Transaction is not a withdrawal."
+        )
+
+    wallet_id = initial["source_wallet_id"]
+
+    if wallet_id is None:
+        raise WithdrawalHoldError(
+            "Withdrawal has no source wallet."
+        )
+
+    wallet = (
+        Wallet.objects
+        .select_for_update()
+        .select_related("ledger_account", "currency")
+        .get(pk=wallet_id)
+    )
+
+    withdrawal = (
+        Transaction.objects
+        .select_for_update(of=("self",))
+        .select_related("currency")
+        .get(pk=transaction_id)
+    )
+
+    # Revalidate after acquiring the transaction lock.
+    if withdrawal.type != OperationType.WITHDRAWAL:
+        raise WithdrawalError(
+            "Transaction is not a withdrawal."
+        )
+
+    if withdrawal.source_wallet_id != wallet.pk:
+        raise WithdrawalError(
+            "Withdrawal source wallet changed."
+        )
+
+    hold = (
+        Hold.objects
+        .select_for_update()
+        .filter(transaction=withdrawal)
+        .first()
+    )
+
+    if hold is None:
+        raise WithdrawalHoldError(
+            "Withdrawal has no associated hold."
+        )
+
+    if hold.wallet_id != wallet.pk:
+        raise WithdrawalHoldError(
+            "Withdrawal hold belongs to another wallet."
+        )
+
+    if hold.amount != withdrawal.amount:
+        raise WithdrawalHoldError(
+            "Withdrawal hold amount does not match transaction amount."
+        )
+
+    if hold.status != Hold.Status.ACTIVE:
+        raise WithdrawalHoldError(
+            "Withdrawal hold is no longer active."
+        )
+
+    if withdrawal.status not in SETTLEABLE_STATUSES:
+        raise WithdrawalNotSettleableError(
+            f"Withdrawal cannot be settled from status "
+            f"{withdrawal.status}."
+        )
+
+    return withdrawal, wallet, hold
+
+@transaction.atomic
+def complete_withdrawal(*, transaction_id):
+    withdrawal, wallet, hold = lock_withdrawal_and_hold(
+        transaction_id=transaction_id,
+    )
+
+    previous_status = withdrawal.status
+
+    settlement_account = get_settlement_account(
+        currency=withdrawal.currency,
+    )
+
+    journal_entry = create_journal_entry(
+        reference=withdrawal.reference,
+        operation_type=OperationType.WITHDRAWAL,
+        currency=withdrawal.currency,
+        description=f"Withdrawal settlement {withdrawal.reference}",
+        transaction_record=withdrawal,
+        lines=[
+            {
+                "account": wallet.ledger_account,
+                "direction": EntryDirection.DEBIT,
+                "amount": withdrawal.amount,
+            },
+            {
+                "account": settlement_account,
+                "direction": EntryDirection.CREDIT,
+                "amount": withdrawal.amount,
+            },
+        ],
+    )
+
+    withdrawal = transition_transaction(
+        transaction_id=withdrawal.id,
+        expected_status=previous_status,
+        new_status=TransactionStatus.COMPLETED,
+    )
+
+    hold.status = Hold.Status.CAPTURED
+    hold.save(update_fields=["status"])
+
+    create_audit_event(
+        actor=None,
+        action="withdrawal_completed",
+        detail={
+            "resource_type": "transaction",
+            "resource_id": str(withdrawal.id),
+            "resource_reference": withdrawal.reference,
+            "provider_reference": withdrawal.provider_reference,
+            "previous_status": previous_status,
+            "resulting_status": withdrawal.status,
+            "outcome": "completed",
+            "wallet_id": str(wallet.id),
+            "amount": withdrawal.amount,
+            "currency": withdrawal.currency.currency_code,
+            "journal_entry_id": str(journal_entry.id),
+        },
+    )
+
+    return withdrawal, journal_entry
+
+@transaction.atomic
+def fail_withdrawal(*, transaction_id):
+    withdrawal, wallet, hold = lock_withdrawal_and_hold(
+        transaction_id=transaction_id,
+    )
+
+    previous_status = withdrawal.status
+
+    withdrawal = transition_transaction(
+        transaction_id=withdrawal.id,
+        expected_status=previous_status,
+        new_status=TransactionStatus.FAILED,
+    )
+
+    hold.status = Hold.Status.RELEASED
+    hold.save(update_fields=["status"])
+
+    create_audit_event(
+        actor=None,
+        action="withdrawal_failed",
+        detail={
+            "resource_type": "transaction",
+            "resource_id": str(withdrawal.id),
+            "resource_reference": withdrawal.reference,
+            "provider_reference": withdrawal.provider_reference,
+            "previous_status": previous_status,
+            "resulting_status": withdrawal.status,
+            "outcome": "failed",
+            "wallet_id": str(wallet.id),
+            "amount": withdrawal.amount,
+            "currency": withdrawal.currency.currency_code,
+        },
+    )
+
+    return withdrawal
