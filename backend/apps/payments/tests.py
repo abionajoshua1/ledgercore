@@ -42,10 +42,18 @@ from apps.payments.transfer_services import (
     lock_and_validate_wallets,
     validate_transfer_limits,
 )
+from apps.payments.withdrawal_services import (
+    WithdrawalHoldError,
+    complete_withdrawal,
+    fail_withdrawal,
+    initiate_withdrawal,
+)
 from apps.users.models import User
+from apps.wallets.models import Hold
 from apps.wallets.services import (
     configure_wallet_transfer_limits,
     create_wallet,
+    get_wallet_available_balance,
     get_wallet_balance,
 )
 
@@ -1648,4 +1656,246 @@ class DepositFailureTests(TestCase):
                 transaction=deposit,
             ).count(),
             0,
+        )
+
+class WithdrawalSettlementTests(TransactionTestCase):
+
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="withdrawal_settlement_user",
+            password="test-password",
+        )
+
+        self.ngn = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        self.wallet = create_wallet(
+            user=self.user,
+            currency=self.ngn,
+        )
+
+        self.settlement_account = LedgerAccount.objects.create(
+            account_code="SETTLEMENT-WITHDRAWAL-NGN",
+            account_name="NGN Withdrawal Settlement Account",
+            account_type=AccountType.ASSET,
+            currency=self.ngn,
+            is_system=True,
+            is_active=True,
+        )
+
+        # Fund the wallet through a balanced journal entry.
+        funding_transaction = create_transaction(
+            type=OperationType.DEPOSIT,
+            status=TransactionStatus.COMPLETED,
+            amount=100000,
+            currency=self.ngn,
+            destination_wallet=self.wallet,
+        )
+
+        create_journal_entry(
+            reference=funding_transaction.reference,
+            operation_type=OperationType.DEPOSIT,
+            currency=self.ngn,
+            description="Withdrawal settlement test funding",
+            transaction_record=funding_transaction,
+            lines=[
+                {
+                    "account": self.settlement_account,
+                    "direction": EntryDirection.DEBIT,
+                    "amount": 100000,
+                },
+                {
+                    "account": self.wallet.ledger_account,
+                    "direction": EntryDirection.CREDIT,
+                    "amount": 100000,
+                },
+            ],
+        )
+            
+        self.assertEqual(
+            get_wallet_balance(wallet=self.wallet),
+            100000,
+        )
+
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            100000,
+        )
+
+    def create_pending_withdrawal(self):
+        response_body, replayed = initiate_withdrawal(
+            user=self.user,
+            wallet_id=self.wallet.id,
+            amount=30000,
+            currency="NGN",
+            idempotency_key="withdrawal-settlement-001",
+            path="/v1/withdrawals",
+        )
+
+        self.assertFalse(replayed)
+
+        return Transaction.objects.get(id=response_body["id"])
+
+    def test_completes_withdrawal_and_captures_hold(self):
+        withdrawal = self.create_pending_withdrawal()
+
+        completed_withdrawal, journal_entry = complete_withdrawal(
+            transaction_id=withdrawal.id,
+        )
+
+        completed_withdrawal.refresh_from_db()
+        hold = Hold.objects.get(transaction=withdrawal)
+
+        self.assertEqual(
+            completed_withdrawal.status,
+            TransactionStatus.COMPLETED,
+        )
+        self.assertEqual(hold.status, Hold.Status.CAPTURED)
+        self.assertEqual(journal_entry.transaction, withdrawal)
+        self.assertEqual(
+            JournalEntry.objects.filter(transaction=withdrawal).count(),
+            1,
+        )
+
+    def test_posts_correct_debit_and_credit_lines(self):
+        withdrawal = self.create_pending_withdrawal()
+
+        _, journal_entry = complete_withdrawal(
+            transaction_id=withdrawal.id,
+        )
+
+        lines = JournalLine.objects.filter(entry=journal_entry)
+
+        self.assertEqual(lines.count(), 2)
+
+        debit_line = lines.get(account=self.wallet.ledger_account)
+        credit_line = lines.get(account=self.settlement_account)
+
+        self.assertEqual(debit_line.direction, EntryDirection.DEBIT)
+        self.assertEqual(credit_line.direction, EntryDirection.CREDIT)
+        self.assertEqual(debit_line.amount, 30000)
+        self.assertEqual(credit_line.amount, 30000)
+
+    def test_failed_withdrawal_releases_hold_without_journal_entry(self):
+        withdrawal = self.create_pending_withdrawal()
+
+        failed_withdrawal = fail_withdrawal(
+            transaction_id=withdrawal.id,
+        )
+
+        failed_withdrawal.refresh_from_db()
+        hold = Hold.objects.get(transaction=withdrawal)
+
+        self.assertEqual(
+            failed_withdrawal.status,
+            TransactionStatus.FAILED,
+        )
+        self.assertEqual(hold.status, Hold.Status.RELEASED)
+        self.assertFalse(
+            JournalEntry.objects.filter(transaction=withdrawal).exists()
+        )
+
+    def test_rejects_completing_already_completed_withdrawal(self):
+        withdrawal = self.create_pending_withdrawal()
+        complete_withdrawal(transaction_id=withdrawal.id)
+
+        with self.assertRaises(WithdrawalHoldError):
+            complete_withdrawal(transaction_id=withdrawal.id)
+
+        self.assertEqual(
+            JournalEntry.objects.filter(transaction=withdrawal).count(),
+            1,
+        )
+
+    def test_rejects_failing_already_failed_withdrawal(self):
+        withdrawal = self.create_pending_withdrawal()
+        fail_withdrawal(transaction_id=withdrawal.id)
+
+        with self.assertRaises(WithdrawalHoldError):
+            fail_withdrawal(transaction_id=withdrawal.id)
+
+        self.assertFalse(
+            JournalEntry.objects.filter(transaction=withdrawal).exists()
+        )
+
+    def test_failed_withdrawal_restores_available_balance(self):
+        withdrawal = self.create_pending_withdrawal()
+
+        available_before_failure = get_wallet_available_balance(
+            wallet=self.wallet,
+        )
+        self.assertEqual(available_before_failure, 70000)
+
+        fail_withdrawal(transaction_id=withdrawal.id)
+
+        available_after_failure = get_wallet_available_balance(
+            wallet=self.wallet,
+        )
+        self.assertEqual(available_after_failure, 100000)
+        
+    @patch("apps.payments.withdrawal_services.create_journal_entry")
+    def test_journal_posting_failure_rolls_back_withdrawal_completion(
+        self,
+        mock_create_journal_entry,
+    ):
+        withdrawal = self.create_pending_withdrawal()
+
+        mock_create_journal_entry.side_effect = RuntimeError(
+            "Simulated journal posting failure"
+        )
+
+        with self.assertRaises(RuntimeError):
+            complete_withdrawal(transaction_id=withdrawal.id)
+
+        withdrawal.refresh_from_db()
+        hold = Hold.objects.get(transaction=withdrawal)
+
+        self.assertEqual(
+            withdrawal.status,
+            TransactionStatus.PENDING,
+        )
+        self.assertEqual(hold.status, Hold.Status.ACTIVE)
+
+        self.assertFalse(
+            JournalEntry.objects.filter(transaction=withdrawal).exists()
+        )
+
+        self.assertEqual(
+            get_wallet_balance(wallet=self.wallet),
+            100000,
+        )
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            70000,
+        )
+        
+    def test_unknown_withdrawal_keeps_hold_active_without_journal_entry(self):
+        withdrawal = self.create_pending_withdrawal()
+
+        withdrawal.status = TransactionStatus.UNKNOWN
+        withdrawal.save(update_fields=["status"])
+
+        withdrawal.refresh_from_db()
+        hold = Hold.objects.get(transaction=withdrawal)
+
+        self.assertEqual(
+            withdrawal.status,
+            TransactionStatus.UNKNOWN,
+        )
+        self.assertEqual(hold.status, Hold.Status.ACTIVE)
+
+        self.assertFalse(
+            JournalEntry.objects.filter(transaction=withdrawal).exists()
+        )
+
+        self.assertEqual(
+            get_wallet_balance(wallet=self.wallet),
+            100000,
+        )
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            70000,
         )
