@@ -72,3 +72,33 @@ def get_payout(provider_reference):
         with connection.cursor() as cursor:
             cursor.execute(query, (provider_reference,))
             return cursor.fetchone()
+        
+def increment_attempt_count(provider_reference):
+    query = """
+        UPDATE payouts
+        SET attempt_count = attempt_count + 1,
+            updated_at = NOW()
+        WHERE provider_reference = %s
+        RETURNING id, provider_reference, amount, currency,
+                  status, attempt_count, created_at, updated_at;
+    """
+
+    with get_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(query, (provider_reference,))
+            return cursor.fetchone()
+        
+def update_payout_status(provider_reference, status):
+    query = """
+        UPDATE payouts
+        SET status = %s,
+            updated_at = NOW()
+        WHERE provider_reference = %s
+        RETURNING id, provider_reference, amount, currency,
+                  status, attempt_count, created_at, updated_at;
+    """
+
+    with get_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(query, (status, provider_reference))
+            return cursor.fetchone()

@@ -95,3 +95,62 @@ class Transaction(models.Model):
                 name="transaction_valid_type",
             ),
         ]
+
+
+class WebhookEventStatus(models.TextChoices):
+    RECEIVED = "RECEIVED", "Received"
+    PROCESSING = "PROCESSING", "Processing"
+    PROCESSED = "PROCESSED", "Processed"
+    QUARANTINED = "QUARANTINED", "Quarantined"
+    FAILED = "FAILED", "Failed"
+
+
+class WebhookEvent(models.Model):
+    id = models.UUIDField(
+        primary_key=True,
+        default=uuid.uuid4,
+        editable=False,
+    )
+    provider_event_id = models.CharField(
+        max_length=100,
+        unique=True,
+    )
+    provider_reference = models.CharField(
+        max_length=100,
+        db_index=True,
+    )
+    raw_payload = models.BinaryField()
+    status = models.CharField(
+        max_length=12,
+        choices=WebhookEventStatus.choices,
+        default=WebhookEventStatus.RECEIVED,
+    )
+    transaction = models.ForeignKey(
+        Transaction,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="webhook_events",
+    )
+    received_at = models.DateTimeField(auto_now_add=True)
+    processed_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    def __str__(self):
+        return self.provider_event_id
+
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["status", "received_at"],
+                name="webhook_status_received_idx",
+            ),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(status__in=WebhookEventStatus.values),
+                name="webhook_event_valid_status",
+            ),
+        ]

@@ -1,10 +1,19 @@
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from database import create_payout, get_payout
+from database import (
+    create_payout,
+    get_payout,
+    increment_attempt_count,
+    update_payout_status,
+)
 
-from config import get_simulation_mode
-from simulator import simulate_payout, SimulatedTimeout
+from config import get_simulation_mode,SimulationMode
+from simulator import (
+    simulate_payout,
+    SimulatedTimeout,
+    SimulatedServerError,
+)
 
 
 app = FastAPI(
@@ -28,20 +37,66 @@ def health_check():
 @app.post("/payouts")
 def initiate_payout(request: PayoutRequest):
     try:
-        status = simulate_payout(get_simulation_mode())
+        mode = get_simulation_mode()
 
-        payout = create_payout(
-            provider_reference=request.provider_reference,
-            amount=request.amount,
-            currency=request.currency,
-            status=status,
-        )
+        if mode == SimulationMode.SUCCESS_THEN_TIMEOUT:
+            status = "SUCCESS"
+
+            payout = create_payout(
+                provider_reference=request.provider_reference,
+                amount=request.amount,
+                currency=request.currency,
+                status=status,
+            )
+
+            raise SimulatedTimeout(
+                "Payout succeeded, but the provider response was lost."
+            )
+
+        if mode == SimulationMode.SERVER_ERROR_THEN_SUCCESS:
+            existing_payout = get_payout(request.provider_reference)
+
+            if existing_payout is None:
+                create_payout(
+                    provider_reference=request.provider_reference,
+                    amount=request.amount,
+                    currency=request.currency,
+                    status="PENDING",
+                )
+
+            payout = increment_attempt_count(request.provider_reference)
+
+            if payout is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Payout record not found.",
+                )
+
+            status = simulate_payout(
+                mode,
+                attempt_count=payout[5],
+            )
+
+            payout = update_payout_status(
+                request.provider_reference,
+                status,
+            )
+
+        else:
+            status = simulate_payout(mode)
+
+            payout = create_payout(
+                provider_reference=request.provider_reference,
+                amount=request.amount,
+                currency=request.currency,
+                status=status,
+            )
 
     except SimulatedTimeout as exc:
-        raise HTTPException(
-            status_code=504,
-            detail=str(exc),
-        )
+        raise HTTPException(status_code=504, detail=str(exc))
+
+    except SimulatedServerError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
 
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
