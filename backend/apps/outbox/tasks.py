@@ -1,3 +1,4 @@
+
 import logging
 
 from celery import shared_task
@@ -7,11 +8,6 @@ from apps.outbox.models import OutboxEvent
 logger = logging.getLogger(__name__)
 
 
-@shared_task(
-    acks_late = True,
-    reject_on_worker_lost = True,
-)
-    
 @shared_task(
     acks_late=True,
     reject_on_worker_lost=True,
@@ -26,3 +22,10 @@ def process_outbox_event(event_id):
             "event_type": event.event_type,
         },
     )
+
+
+@shared_task
+def publish_outbox_events():
+    from apps.outbox.services import publish_pending_events
+
+    return publish_pending_events()

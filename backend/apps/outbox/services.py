@@ -2,11 +2,12 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.outbox.models import OutboxEvent
-from apps.outbox.tasks import process_outbox_event
 
 BATCH_SIZE = 100
 
 def dispatch_outbox_event(event_id):
+    from apps.outbox.tasks import process_outbox_event
+
     process_outbox_event.delay(event_id)
 
 def create_outbox_event(*, event_type, payload):
