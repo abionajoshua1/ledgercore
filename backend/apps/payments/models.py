@@ -154,3 +154,72 @@ class WebhookEvent(models.Model):
                 name="webhook_event_valid_status",
             ),
         ]
+
+
+class ProviderAttemptStatus(models.TextChoices):
+    STARTED = "STARTED", "Started"
+    SUCCEEDED = "SUCCEEDED", "Succeeded"
+    FAILED = "FAILED", "Failed"
+    UNKNOWN = "UNKNOWN", "Unknown"
+
+
+class ProviderAttempt(models.Model):
+    id = models.UUIDField(
+        primary_key=True,
+        default=uuid.uuid4,
+        editable=False,
+    )
+    transaction = models.ForeignKey(
+        Transaction,
+        on_delete=models.PROTECT,
+        related_name="provider_attempts",
+    )
+    attempt_number = models.PositiveIntegerField()
+    status = models.CharField(
+        max_length=10,
+        choices=ProviderAttemptStatus.choices,
+        default=ProviderAttemptStatus.STARTED,
+    )
+    http_status_code = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+    )
+    error_message = models.TextField(
+        blank=True,
+        default="",
+    )
+    started_at = models.DateTimeField(auto_now_add=True)
+    completed_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    def __str__(self):
+        return (
+            f"{self.transaction.reference} "
+            f"- Attempt {self.attempt_number}"
+        )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["transaction", "attempt_number"],
+                name="unique_transaction_provider_attempt",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(attempt_number__gt=0),
+                name="provider_attempt_number_positive",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    status__in=ProviderAttemptStatus.values
+                ),
+                name="provider_attempt_valid_status",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["transaction", "status"],
+                name="provider_attempt_status_idx",
+            ),
+        ]
