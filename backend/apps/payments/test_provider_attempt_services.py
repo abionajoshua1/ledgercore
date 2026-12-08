@@ -63,3 +63,23 @@ class ProviderAttemptServiceTests(TestCase):
             ).count(),
             2,
         )
+        
+    def test_rejects_deposit_transaction(self):
+        deposit = create_transaction(
+            type=OperationType.DEPOSIT,
+            amount=5000,
+            currency=self.currency,
+            status=TransactionStatus.PENDING,
+        )
+
+        with self.assertRaises(InvalidProviderAttemptError):
+            create_provider_attempt(
+                transaction_id=deposit.id,
+            )
+
+        self.assertEqual(
+            ProviderAttempt.objects.filter(
+                transaction=deposit,
+            ).count(),
+            0,
+        )
