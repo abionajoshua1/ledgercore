@@ -1,4 +1,8 @@
-from django.test import TestCase
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+from django.db import close_old_connections
+from django.test import TestCase, TransactionTestCase
 
 from apps.accounting.models import Currency, OperationType
 from apps.payments.models import (
@@ -7,11 +11,11 @@ from apps.payments.models import (
     Transaction,
     TransactionStatus,
 )
-from apps.payments.services import create_transaction
 from apps.payments.provider_attempt_services import (
-    create_provider_attempt,
     InvalidProviderAttemptError,
+    create_provider_attempt,
 )
+from apps.payments.services import create_transaction
 
 
 class ProviderAttemptServiceTests(TestCase):
@@ -82,4 +86,94 @@ class ProviderAttemptServiceTests(TestCase):
                 transaction=deposit,
             ).count(),
             0,
+        )
+        
+    def test_rejects_completed_withdrawal(self):
+        self.withdrawal.status = TransactionStatus.COMPLETED
+        self.withdrawal.save(update_fields=["status"])
+
+        with self.assertRaises(InvalidProviderAttemptError):
+            create_provider_attempt(
+                transaction_id=self.withdrawal.id,
+            )
+
+        self.assertEqual(
+            ProviderAttempt.objects.filter(
+                transaction=self.withdrawal,
+            ).count(),
+            0,
+        )
+        
+    def test_rejects_failed_withdrawal(self):
+        self.withdrawal.status = TransactionStatus.FAILED
+        self.withdrawal.save(update_fields=["status"])
+
+        with self.assertRaises(InvalidProviderAttemptError):
+            create_provider_attempt(
+                transaction_id=self.withdrawal.id,
+            )
+
+        self.assertEqual(
+            ProviderAttempt.objects.filter(
+                transaction=self.withdrawal,
+            ).count(),
+            0,
+        )
+        
+    def test_raises_when_transaction_does_not_exist(self):
+        with self.assertRaises(Transaction.DoesNotExist):
+            create_provider_attempt(
+                transaction_id="00000000-0000-0000-0000-000000000000",
+            )
+            
+class ProviderAttemptConcurrencyTests(TransactionTestCase):
+    def setUp(self):
+        self.currency = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        self.withdrawal = create_transaction(
+            type=OperationType.WITHDRAWAL,
+            amount=5000,
+            currency=self.currency,
+            status=TransactionStatus.PENDING,
+        )
+
+    def test_concurrent_workers_receive_unique_attempt_numbers(self):
+        barrier = Barrier(2)
+
+        def create_attempt():
+            close_old_connections()
+
+            try:
+                barrier.wait()
+
+                attempt = create_provider_attempt(
+                    transaction_id=self.withdrawal.id,
+                )
+
+                return attempt.attempt_number
+
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [
+                executor.submit(create_attempt),
+                executor.submit(create_attempt),
+            ]
+
+            attempt_numbers = [
+                future.result() for future in futures
+            ]
+
+        self.assertCountEqual(attempt_numbers, [1, 2])
+
+        self.assertEqual(
+            ProviderAttempt.objects.filter(
+                transaction=self.withdrawal,
+            ).count(),
+            2,
         )
