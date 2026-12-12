@@ -34,6 +34,10 @@ class ProviderTimeoutError(ProviderError):
     """The provider request timed out; its outcome may be unknown."""
 
 
+class ProviderOutcomeUnknownError(ProviderError):
+    """Communication failed and the payout outcome is uncertain."""
+
+
 class ProviderUnavailableError(ProviderError):
     """The provider could not be reached or returned a server error."""
 
@@ -48,7 +52,8 @@ class InvalidProviderResponseError(ProviderError):
 
 class ProviderPayoutNotFoundError(ProviderError):
     """The provider has no payout record for this reference."""
-    
+
+
 class ProviderGatewayTimeoutError(ProviderError):
     """The provider gateway timed out; payout outcome may be unknown."""
 
@@ -111,6 +116,11 @@ def initiate_payout(
             )
             response.raise_for_status()
 
+    except httpx.ConnectError as exc:
+        raise ProviderUnavailableError(
+            "Could not establish a connection to the provider."
+        ) from exc
+
     except httpx.TimeoutException as exc:
         raise ProviderTimeoutError(
             "Provider request timed out; payout outcome is uncertain."
@@ -126,15 +136,15 @@ def initiate_payout(
             raise ProviderUnavailableError(
                 "Provider returned a server error."
             ) from exc
-            
+
         raise ProviderRejectedError(
             f"Provider rejected the payout request "
             f"(HTTP {exc.response.status_code})."
         ) from exc
 
     except httpx.RequestError as exc:
-        raise ProviderUnavailableError(
-            "Could not communicate with the provider."
+        raise ProviderOutcomeUnknownError(
+            "Provider communication failed; payout outcome is uncertain."
         ) from exc
 
     try:

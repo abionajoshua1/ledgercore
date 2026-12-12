@@ -1,7 +1,8 @@
-from apps.accounting.models import OperationType
 from django.db import transaction
 from django.db.models import Max
+from django.utils import timezone
 
+from apps.accounting.models import OperationType
 from apps.payments.models import (
     ProviderAttempt,
     ProviderAttemptStatus,
@@ -34,7 +35,6 @@ def create_provider_attempt(*, transaction_id):
     if withdrawal.status not in {
         TransactionStatus.PENDING,
         TransactionStatus.PROCESSING,
-        TransactionStatus.UNKNOWN,
     }:
         raise InvalidProviderAttemptError(
             f"Cannot create a provider attempt for "
@@ -55,3 +55,47 @@ def create_provider_attempt(*, transaction_id):
         attempt_number=next_attempt_number,
         status=ProviderAttemptStatus.STARTED,
     )
+
+@transaction.atomic
+def complete_provider_attempt(
+    *,
+    attempt_id,
+    status,
+    http_status_code=None,
+    error_message="",
+):
+    attempt = (
+        ProviderAttempt.objects
+        .select_for_update()
+        .get(pk=attempt_id)
+    )
+
+    if attempt.status != ProviderAttemptStatus.STARTED:
+        raise InvalidProviderAttemptError(
+            "Only started provider attempts can be completed."
+        )
+
+    if status not in {
+        ProviderAttemptStatus.SUCCEEDED,
+        ProviderAttemptStatus.FAILED,
+        ProviderAttemptStatus.UNKNOWN,
+    }:
+        raise InvalidProviderAttemptError(
+            "Invalid provider attempt outcome."
+        )
+
+    attempt.status = status
+    attempt.http_status_code = http_status_code
+    attempt.error_message = error_message
+    attempt.completed_at = timezone.now()
+
+    attempt.save(
+        update_fields=[
+            "status",
+            "http_status_code",
+            "error_message",
+            "completed_at",
+        ]
+    )
+
+    return attempt

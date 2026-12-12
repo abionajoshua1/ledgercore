@@ -7,6 +7,7 @@ from django.test import SimpleTestCase, override_settings
 from apps.payments.providers import (
     InvalidProviderResponseError,
     ProviderGatewayTimeoutError,
+    ProviderOutcomeUnknownError,
     ProviderPayoutNotFoundError,
     ProviderRejectedError,
     ProviderStatus,
@@ -176,4 +177,35 @@ class ProviderClientTests(SimpleTestCase):
                 amount=5000,
                 currency="NGN",
                 transport=httpx.MockTransport(mock_provider),
+            )
+    
+    def test_initiate_payout_handles_connection_error(self):
+        transport = httpx.MockTransport(
+            lambda request: (_ for _ in ()).throw(
+                httpx.ConnectError("Connection refused")
+            )
+        )
+
+        with self.assertRaises(ProviderUnavailableError):
+            initiate_payout(
+                provider_reference=self.provider_reference,
+                amount=5000,
+                currency="NGN",
+                transport=transport,
+            )
+
+
+    def test_initiate_payout_handles_read_error(self):
+        transport = httpx.MockTransport(
+            lambda request: (_ for _ in ()).throw(
+                httpx.ReadError("Connection interrupted")
+            )
+        )
+
+        with self.assertRaises(ProviderOutcomeUnknownError):
+            initiate_payout(
+                provider_reference=self.provider_reference,
+                amount=5000,
+                currency="NGN",
+                transport=transport,
             )

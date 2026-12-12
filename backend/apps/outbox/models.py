@@ -1,3 +1,4 @@
+import uuid
 
 from django.db import models
 from django.db.models import Q
@@ -12,6 +13,8 @@ class OutboxEvent(models.Model):
 
     # Processing tracking
     attempts = models.PositiveIntegerField(default=0)
+    processing_started_at = models.DateTimeField(null=True, blank=True)
+    processing_token = models.UUIDField(null=True, blank=True, editable=False)
     processed_at = models.DateTimeField(null=True, blank=True)
     last_error = models.TextField(blank=True, default="")
     dead_lettered_at = models.DateTimeField(null=True, blank=True)

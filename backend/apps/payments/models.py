@@ -70,7 +70,7 @@ class Transaction(models.Model):
         return self.reference
 
     class Meta:
-        constraints = [
+        constraints = [  # noqa: RUF012
             models.CheckConstraint(
                 condition=Q(amount__gt=0),
                 name="transaction_amount_greater_than_zero",
@@ -142,13 +142,13 @@ class WebhookEvent(models.Model):
         return self.provider_event_id
 
     class Meta:
-        indexes = [
+        indexes = [  # noqa: RUF012
             models.Index(
                 fields=["status", "received_at"],
                 name="webhook_status_received_idx",
             ),
         ]
-        constraints = [
+        constraints = [  # noqa: RUF012
             models.CheckConstraint(
                 condition=models.Q(status__in=WebhookEventStatus.values),
                 name="webhook_event_valid_status",
@@ -201,7 +201,7 @@ class ProviderAttempt(models.Model):
         )
 
     class Meta:
-        constraints = [
+        constraints = [  # noqa: RUF012
             models.UniqueConstraint(
                 fields=["transaction", "attempt_number"],
                 name="unique_transaction_provider_attempt",
@@ -217,7 +217,7 @@ class ProviderAttempt(models.Model):
                 name="provider_attempt_valid_status",
             ),
         ]
-        indexes = [
+        indexes = [  # noqa: RUF012
             models.Index(
                 fields=["transaction", "status"],
                 name="provider_attempt_status_idx",
