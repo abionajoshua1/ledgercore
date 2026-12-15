@@ -13,7 +13,9 @@ from apps.payments.models import (
 )
 from apps.payments.provider_attempt_services import (
     InvalidProviderAttemptError,
+    complete_provider_attempt,
     create_provider_attempt,
+    resolve_provider_attempt,
 )
 from apps.payments.services import create_transaction
 
@@ -177,3 +179,109 @@ class ProviderAttemptConcurrencyTests(TransactionTestCase):
             ).count(),
             2,
         )
+        
+class ProviderAttemptReconciliationTests(TestCase):
+    def setUp(self):
+        self.currency = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        self.withdrawal = create_transaction(
+            type=OperationType.WITHDRAWAL,
+            amount=5000,
+            currency=self.currency,
+            status=TransactionStatus.PROCESSING,
+        )
+
+        self.attempt = create_provider_attempt(
+            transaction_id=self.withdrawal.id,
+        )
+
+        complete_provider_attempt(
+            attempt_id=self.attempt.id,
+            status=ProviderAttemptStatus.UNKNOWN,
+            http_status_code=504,
+            error_message="Provider gateway timed out.",
+        )
+
+        self.withdrawal.status = TransactionStatus.UNKNOWN
+        self.withdrawal.save(update_fields=["status"])
+
+    def test_resolves_unknown_attempt_as_succeeded(self):
+        resolved = resolve_provider_attempt(
+            attempt_id=self.attempt.id,
+            status=ProviderAttemptStatus.SUCCEEDED,
+            http_status_code=200,
+        )
+
+        self.assertEqual(
+            resolved.status,
+            ProviderAttemptStatus.SUCCEEDED,
+        )
+        self.assertEqual(resolved.http_status_code, 200)
+        self.assertIsNotNone(resolved.completed_at)
+
+        self.assertEqual(
+            ProviderAttempt.objects.filter(
+                transaction=self.withdrawal,
+            ).count(),
+            1,
+        )
+
+    def test_resolves_unknown_attempt_as_failed(self):
+        resolved = resolve_provider_attempt(
+            attempt_id=self.attempt.id,
+            status=ProviderAttemptStatus.FAILED,
+            http_status_code=200,
+        )
+
+        self.assertEqual(
+            resolved.status,
+            ProviderAttemptStatus.FAILED,
+        )
+
+        self.assertEqual(
+            ProviderAttempt.objects.filter(
+                transaction=self.withdrawal,
+            ).count(),
+            1,
+        )
+
+    def test_rejects_started_attempt(self):
+        processing_withdrawal = create_transaction(
+            type=OperationType.WITHDRAWAL,
+            amount=3000,
+            currency=self.currency,
+            status=TransactionStatus.PROCESSING,
+        )
+
+        started_attempt = create_provider_attempt(
+            transaction_id=processing_withdrawal.id,
+        )
+
+        with self.assertRaises(InvalidProviderAttemptError):
+            resolve_provider_attempt(
+                attempt_id=started_attempt.id,
+                status=ProviderAttemptStatus.SUCCEEDED,
+            )
+
+    def test_rejects_invalid_resolution_status(self):
+        with self.assertRaises(InvalidProviderAttemptError):
+            resolve_provider_attempt(
+                attempt_id=self.attempt.id,
+                status=ProviderAttemptStatus.STARTED,
+            )
+
+    def test_rejects_resolving_attempt_twice(self):
+        resolve_provider_attempt(
+            attempt_id=self.attempt.id,
+            status=ProviderAttemptStatus.SUCCEEDED,
+        )
+
+        with self.assertRaises(InvalidProviderAttemptError):
+            resolve_provider_attempt(
+                attempt_id=self.attempt.id,
+                status=ProviderAttemptStatus.FAILED,
+            )

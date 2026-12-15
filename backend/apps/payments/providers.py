@@ -40,6 +40,9 @@ class ProviderOutcomeUnknownError(ProviderError):
 
 class ProviderUnavailableError(ProviderError):
     """The provider could not be reached or returned a server error."""
+    
+class ProviderRetryableError(ProviderError):
+    """The provider returned a known transient error that is safe to retry."""
 
 
 class ProviderRejectedError(ProviderError):
@@ -132,9 +135,14 @@ def initiate_payout(
                 "Provider gateway timed out; payout outcome is uncertain."
             ) from exc
 
+        if exc.response.status_code == 503:
+            raise ProviderRetryableError(
+                "Provider is temporarily unavailable; retry is safe."
+            ) from exc
+
         if exc.response.status_code >= 500:
-            raise ProviderUnavailableError(
-                "Provider returned a server error."
+            raise ProviderOutcomeUnknownError(
+                "Provider returned a server error; payout outcome is uncertain."
             ) from exc
 
         raise ProviderRejectedError(

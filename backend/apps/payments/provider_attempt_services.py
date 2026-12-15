@@ -99,3 +99,45 @@ def complete_provider_attempt(
     )
 
     return attempt
+
+@transaction.atomic
+def resolve_provider_attempt(
+    *,
+    attempt_id,
+    status,
+    http_status_code=None,
+):
+    attempt = (
+        ProviderAttempt.objects
+        .select_for_update()
+        .get(pk=attempt_id)
+    )
+
+    if attempt.status != ProviderAttemptStatus.UNKNOWN:
+        raise InvalidProviderAttemptError(
+            "Only unknown provider attempts can be resolved."
+        )
+
+    if status not in {
+        ProviderAttemptStatus.SUCCEEDED,
+        ProviderAttemptStatus.FAILED,
+    }:
+        raise InvalidProviderAttemptError(
+            "A provider attempt can only be resolved as succeeded or failed."
+        )
+
+    attempt.status = status
+    attempt.http_status_code = http_status_code
+    attempt.error_message = ""
+    attempt.completed_at = timezone.now()
+
+    attempt.save(
+        update_fields=[
+            "status",
+            "http_status_code",
+            "error_message",
+            "completed_at",
+        ]
+    )
+
+    return attempt

@@ -6,7 +6,11 @@ from django.test import TestCase
 from django.utils import timezone
 
 from apps.outbox.models import OutboxEvent
-from apps.outbox.services import claim_outbox_event
+from apps.outbox.services import (
+    claim_outbox_event,
+    complete_outbox_event,
+    release_outbox_event,
+)
 
 
 class ClaimOutboxEventTests(TestCase):
@@ -83,3 +87,86 @@ class ClaimOutboxEventTests(TestCase):
         )
 
         self.assertIsNone(token)
+        
+    
+    def test_completes_event_with_current_token(self):
+        token = claim_outbox_event(event_id=self.event.id)
+
+        result = complete_outbox_event(
+            event_id=self.event.id,
+            processing_token=token,
+        )
+
+        self.assertTrue(result)
+
+        self.event.refresh_from_db()
+        self.assertIsNotNone(self.event.processed_at)
+        self.assertIsNone(self.event.processing_started_at)
+        self.assertIsNone(self.event.processing_token)
+        self.assertEqual(self.event.last_error, "")
+
+    def test_stale_worker_cannot_complete_reclaimed_event(self):
+        old_token = claim_outbox_event(event_id=self.event.id)
+
+        old_time = timezone.now() - timedelta(minutes=10)
+
+        OutboxEvent.objects.filter(pk=self.event.id).update(
+            processing_started_at=old_time,
+        )
+
+        new_token = claim_outbox_event(event_id=self.event.id)
+
+        result = complete_outbox_event(
+            event_id=self.event.id,
+            processing_token=old_token,
+        )
+
+        self.assertFalse(result)
+
+        self.event.refresh_from_db()
+        self.assertEqual(self.event.processing_token, new_token)
+        self.assertIsNone(self.event.processed_at)
+
+    def test_releases_event_with_current_token(self):
+        token = claim_outbox_event(event_id=self.event.id)
+
+        result = release_outbox_event(
+            event_id=self.event.id,
+            processing_token=token,
+            error="Temporary processing failure",
+        )
+
+        self.assertTrue(result)
+
+        self.event.refresh_from_db()
+        self.assertIsNone(self.event.processing_started_at)
+        self.assertIsNone(self.event.processing_token)
+        self.assertEqual(
+            self.event.last_error,
+            "Temporary processing failure",
+        )
+        self.assertEqual(self.event.attempts, 1)
+
+    def test_stale_worker_cannot_release_reclaimed_event(self):
+        old_token = claim_outbox_event(event_id=self.event.id)
+
+        old_time = timezone.now() - timedelta(minutes=10)
+
+        OutboxEvent.objects.filter(pk=self.event.id).update(
+            processing_started_at=old_time,
+        )
+
+        new_token = claim_outbox_event(event_id=self.event.id)
+
+        result = release_outbox_event(
+            event_id=self.event.id,
+            processing_token=old_token,
+            error="Stale worker failure",
+        )
+
+        self.assertFalse(result)
+
+        self.event.refresh_from_db()
+        self.assertEqual(self.event.processing_token, new_token)
+        self.assertEqual(self.event.attempts, 2)
+        self.assertEqual(self.event.last_error, "")

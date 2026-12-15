@@ -10,6 +10,7 @@ from apps.payments.providers import (
     ProviderOutcomeUnknownError,
     ProviderPayoutNotFoundError,
     ProviderRejectedError,
+    ProviderRetryableError,
     ProviderStatus,
     ProviderTimeoutError,
     ProviderUnavailableError,
@@ -101,7 +102,7 @@ class ProviderClientTests(SimpleTestCase):
         def mock_provider(request):
             return httpx.Response(503, json={"detail": "Provider unavailable"})
 
-        with self.assertRaises(ProviderUnavailableError):
+        with self.assertRaises(ProviderRetryableError):
             initiate_payout(
                 provider_reference=self.provider_reference,
                 amount=5000,
