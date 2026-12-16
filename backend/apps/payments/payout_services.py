@@ -12,10 +12,14 @@ from apps.payments.provider_attempt_services import (
     create_provider_attempt,
 )
 from apps.payments.providers import (
+    InvalidProviderResponseError,
     ProviderGatewayTimeoutError,
+    ProviderOutcomeUnknownError,
     ProviderRejectedError,
     ProviderRetryableError,
     ProviderStatus,
+    ProviderTimeoutError,
+    ProviderUnavailableError,
     initiate_payout,
 )
 from apps.payments.transaction_services import (
@@ -56,6 +60,20 @@ def _prepare_payout(*, transaction_id):
         )
 
         return withdrawal, attempt
+    
+def _mark_payout_unknown(*, withdrawal, attempt, error):
+    with transaction.atomic():
+        complete_provider_attempt(
+            attempt_id=attempt.id,
+            status=ProviderAttemptStatus.UNKNOWN,
+            error_message=str(error),
+        )
+
+        return transition_transaction(
+            transaction_id=withdrawal.id,
+            expected_status=TransactionStatus.PROCESSING,
+            new_status=TransactionStatus.UNKNOWN,
+        )
 
 
 def process_payout(*, transaction_id):
@@ -85,6 +103,8 @@ def process_payout(*, transaction_id):
             )
 
     except ProviderRetryableError as exc:
+        # The provider returned a retryable response.
+        # Record the first attempt and create one retry attempt.
         with transaction.atomic():
             complete_provider_attempt(
                 attempt_id=active_attempt.id,
@@ -92,30 +112,19 @@ def process_payout(*, transaction_id):
                 error_message=str(exc),
             )
 
-            active_attempt = create_provider_attempt(
+            retry_attempt = create_provider_attempt(
                 transaction_id=withdrawal.id,
             )
 
+            active_attempt = retry_attempt
+
+        # Retry exactly once using the same provider reference.
         try:
             provider_result = initiate_payout(
                 provider_reference=withdrawal.provider_reference,
                 amount=withdrawal.amount,
                 currency=withdrawal.currency.currency_code,
             )
-
-        except ProviderGatewayTimeoutError as retry_exc:
-            with transaction.atomic():
-                complete_provider_attempt(
-                    attempt_id=active_attempt.id,
-                    status=ProviderAttemptStatus.UNKNOWN,
-                    error_message=str(retry_exc),
-                )
-
-                return transition_transaction(
-                    transaction_id=withdrawal.id,
-                    expected_status=TransactionStatus.PROCESSING,
-                    new_status=TransactionStatus.UNKNOWN,
-                )
 
         except ProviderRejectedError as retry_exc:
             with transaction.atomic():
@@ -129,19 +138,32 @@ def process_payout(*, transaction_id):
                     transaction_id=withdrawal.id,
                 )
 
-    except ProviderGatewayTimeoutError as exc:
-        with transaction.atomic():
-            complete_provider_attempt(
-                attempt_id=active_attempt.id,
-                status=ProviderAttemptStatus.UNKNOWN,
-                error_message=str(exc),
+        except (
+            ProviderRetryableError,
+            ProviderGatewayTimeoutError,
+            ProviderTimeoutError,
+            ProviderOutcomeUnknownError,
+            InvalidProviderResponseError,
+            ProviderUnavailableError,
+        ) as retry_exc:
+            return _mark_payout_unknown(
+                withdrawal=withdrawal,
+                attempt=active_attempt,
+                error=retry_exc,
             )
 
-            return transition_transaction(
-                transaction_id=withdrawal.id,
-                expected_status=TransactionStatus.PROCESSING,
-                new_status=TransactionStatus.UNKNOWN,
-            )
+    except (
+        ProviderGatewayTimeoutError,
+        ProviderTimeoutError,
+        ProviderOutcomeUnknownError,
+        InvalidProviderResponseError,
+        ProviderUnavailableError,
+    ) as exc:
+        return _mark_payout_unknown(
+            withdrawal=withdrawal,
+            attempt=active_attempt,
+            error=exc,
+        )
 
     if provider_result.status == ProviderStatus.SUCCESS:
         with transaction.atomic():
@@ -154,6 +176,17 @@ def process_payout(*, transaction_id):
                 transaction_id=withdrawal.id,
             )
 
-    raise NotImplementedError(
-        "Non-successful provider outcomes are not implemented yet."
+    if provider_result.status == ProviderStatus.FAILED:
+        with transaction.atomic():
+            complete_provider_attempt(
+                attempt_id=active_attempt.id,
+                status=ProviderAttemptStatus.FAILED,
+            )
+
+            return fail_withdrawal(
+                transaction_id=withdrawal.id,
+            )
+
+    raise InvalidProviderResponseError(
+        "Provider returned an unsupported payout status."
     )

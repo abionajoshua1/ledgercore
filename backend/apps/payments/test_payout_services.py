@@ -282,3 +282,205 @@ class PayoutOrchestrationTests(TransactionTestCase):
             mock_initiate_payout.call_args_list[0].kwargs["provider_reference"],
             mock_initiate_payout.call_args_list[1].kwargs["provider_reference"],
         )
+        
+    @patch("apps.payments.payout_services.initiate_payout")
+    def test_retry_timeout_marks_payout_unknown(
+        self,
+        mock_initiate_payout,
+    ):
+        from apps.payments.payout_services import process_payout
+        from apps.payments.providers import (
+            ProviderRetryableError,
+            ProviderTimeoutError,
+        )
+
+        withdrawal = self.create_pending_withdrawal()
+
+        mock_initiate_payout.side_effect = [
+            ProviderRetryableError("Provider temporarily unavailable."),
+            ProviderTimeoutError("Retry request timed out."),
+        ]
+
+        process_payout(transaction_id=withdrawal.id)
+
+        withdrawal.refresh_from_db()
+        hold = Hold.objects.get(transaction=withdrawal)
+
+        attempts = ProviderAttempt.objects.filter(
+            transaction=withdrawal,
+        ).order_by("attempt_number")
+
+        self.assertEqual(
+            withdrawal.status,
+            TransactionStatus.UNKNOWN,
+        )
+        self.assertEqual(
+            attempts.count(),
+            2,
+        )
+        self.assertEqual(
+            attempts[0].status,
+            ProviderAttemptStatus.FAILED,
+        )
+        self.assertEqual(
+            attempts[1].status,
+            ProviderAttemptStatus.UNKNOWN,
+        )
+        self.assertEqual(hold.status, Hold.Status.ACTIVE)
+
+        self.assertEqual(
+            JournalEntry.objects.filter(transaction=withdrawal).count(),
+            0,
+        )
+        self.assertEqual(get_wallet_balance(wallet=self.wallet), 100000)
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            70000,
+        )
+
+        self.assertEqual(mock_initiate_payout.call_count, 2)
+        
+    @patch("apps.payments.payout_services.initiate_payout")
+    def test_second_retryable_error_marks_payout_unknown(
+        self,
+        mock_initiate_payout,
+    ):
+        from apps.payments.payout_services import process_payout
+        from apps.payments.providers import ProviderRetryableError
+
+        withdrawal = self.create_pending_withdrawal()
+
+        mock_initiate_payout.side_effect = [
+            ProviderRetryableError("First request returned 503."),
+            ProviderRetryableError("Retry request also returned 503."),
+        ]
+
+        process_payout(transaction_id=withdrawal.id)
+
+        withdrawal.refresh_from_db()
+        hold = Hold.objects.get(transaction=withdrawal)
+
+        attempts = ProviderAttempt.objects.filter(
+            transaction=withdrawal,
+        ).order_by("attempt_number")
+
+        self.assertEqual(withdrawal.status, TransactionStatus.UNKNOWN)
+        self.assertEqual(attempts.count(), 2)
+
+        self.assertEqual(
+            attempts[0].status,
+            ProviderAttemptStatus.FAILED,
+        )
+        self.assertEqual(
+            attempts[1].status,
+            ProviderAttemptStatus.UNKNOWN,
+        )
+
+        self.assertEqual(hold.status, Hold.Status.ACTIVE)
+        self.assertEqual(
+            JournalEntry.objects.filter(transaction=withdrawal).count(),
+            0,
+        )
+        self.assertEqual(get_wallet_balance(wallet=self.wallet), 100000)
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            70000,
+        )
+
+        self.assertEqual(mock_initiate_payout.call_count, 2)
+        
+    @patch("apps.payments.payout_services.initiate_payout")
+    def test_provider_failed_response_fails_withdrawal(
+        self,
+        mock_initiate_payout,
+    ):
+        from apps.payments.payout_services import process_payout
+        from apps.payments.providers import ProviderResult, ProviderStatus
+
+        withdrawal = self.create_pending_withdrawal()
+
+        mock_initiate_payout.return_value = ProviderResult(
+            status=ProviderStatus.FAILED,
+            provider_reference=withdrawal.provider_reference,
+        )
+
+        result = process_payout(transaction_id=withdrawal.id)
+
+        withdrawal.refresh_from_db()
+        hold = Hold.objects.get(transaction=withdrawal)
+        attempt = ProviderAttempt.objects.get(transaction=withdrawal)
+
+        self.assertEqual(result.status, TransactionStatus.FAILED)
+        self.assertEqual(withdrawal.status, TransactionStatus.FAILED)
+        self.assertEqual(attempt.status, ProviderAttemptStatus.FAILED)
+        self.assertEqual(hold.status, Hold.Status.RELEASED)
+
+        self.assertEqual(
+            JournalEntry.objects.filter(transaction=withdrawal).count(),
+            0,
+        )
+        self.assertEqual(get_wallet_balance(wallet=self.wallet), 100000)
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            100000,
+        )
+
+        mock_initiate_payout.assert_called_once()
+        
+    @patch("apps.payments.payout_services.initiate_payout")
+    def test_retry_provider_failed_response_fails_withdrawal(
+        self,
+        mock_initiate_payout,
+    ):
+        from apps.payments.payout_services import process_payout
+        from apps.payments.providers import (
+            ProviderResult,
+            ProviderRetryableError,
+            ProviderStatus,
+        )
+
+        withdrawal = self.create_pending_withdrawal()
+
+        mock_initiate_payout.side_effect = [
+            ProviderRetryableError("First request returned 503."),
+            ProviderResult(
+                status=ProviderStatus.FAILED,
+                provider_reference=withdrawal.provider_reference,
+            ),
+        ]
+
+        result = process_payout(transaction_id=withdrawal.id)
+
+        withdrawal.refresh_from_db()
+        hold = Hold.objects.get(transaction=withdrawal)
+
+        attempts = ProviderAttempt.objects.filter(
+            transaction=withdrawal,
+        ).order_by("attempt_number")
+
+        self.assertEqual(result.status, TransactionStatus.FAILED)
+        self.assertEqual(withdrawal.status, TransactionStatus.FAILED)
+
+        self.assertEqual(attempts.count(), 2)
+        self.assertEqual(
+            attempts[0].status,
+            ProviderAttemptStatus.FAILED,
+        )
+        self.assertEqual(
+            attempts[1].status,
+            ProviderAttemptStatus.FAILED,
+        )
+
+        self.assertEqual(hold.status, Hold.Status.RELEASED)
+
+        self.assertEqual(
+            JournalEntry.objects.filter(transaction=withdrawal).count(),
+            0,
+        )
+        self.assertEqual(get_wallet_balance(wallet=self.wallet), 100000)
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            100000,
+        )
+
+        self.assertEqual(mock_initiate_payout.call_count, 2)
