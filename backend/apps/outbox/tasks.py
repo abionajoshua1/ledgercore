@@ -4,8 +4,14 @@ import logging
 from celery import shared_task
 
 from apps.outbox.models import OutboxEvent
+from apps.outbox.services import (
+    claim_outbox_event,
+    complete_outbox_event,
+    release_outbox_event,
+)
 
 logger = logging.getLogger(__name__)
+
 
 
 
@@ -14,6 +20,15 @@ logger = logging.getLogger(__name__)
     reject_on_worker_lost=True,
 )
 def process_outbox_event(event_id):
+    processing_token = claim_outbox_event(event_id=event_id)
+
+    if processing_token is None:
+        logger.info(
+            "Outbox event could not be claimed",
+            extra={"event_id": event_id},
+        )
+        return
+
     event = OutboxEvent.objects.get(pk=event_id)
 
     logger.info(
@@ -23,14 +38,26 @@ def process_outbox_event(event_id):
             "event_type": event.event_type,
         },
     )
+    
+    try:
+        if event.event_type == "payout_requested":
+            from apps.payments.payout_services import process_payout
 
-    if event.event_type == "payout_requested":
-        from apps.payments.payout_services import process_payout
+            process_payout(
+                transaction_id=event.payload["transaction_id"],
+            )
 
-        process_payout(
-            transaction_id=event.payload["transaction_id"],
+        complete_outbox_event(
+            event_id=event.id,
+            processing_token=processing_token,
         )
-
+    except Exception as exc:
+        release_outbox_event(
+            event_id=event.id,
+            processing_token=processing_token,
+            error=exc,
+        )
+        raise
 
 @shared_task
 def publish_outbox_events():

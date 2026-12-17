@@ -21,3 +21,115 @@ class ProcessOutboxEventTests(TestCase):
         mock_process_payout.assert_called_once_with(
             transaction_id="550e8400-e29b-41d4-a716-446655440000"
         )
+        
+    
+    @patch("apps.payments.payout_services.process_payout")
+    @patch("apps.outbox.tasks.claim_outbox_event")
+    def test_claims_event_before_processing(
+        self,
+        mock_claim,
+        mock_process_payout,
+    ):
+        from uuid import uuid4
+
+        event = OutboxEvent.objects.create(
+            event_type="payout_requested",
+            payload={
+                "transaction_id": "550e8400-e29b-41d4-a716-446655440000"
+            },
+        )
+        processing_token = uuid4()
+        mock_claim.return_value = processing_token
+
+        process_outbox_event(event.id)
+
+        mock_claim.assert_called_once_with(event_id=event.id)
+        mock_process_payout.assert_called_once()
+        
+    
+    @patch("apps.payments.payout_services.process_payout")
+    @patch("apps.outbox.tasks.complete_outbox_event")
+    @patch("apps.outbox.tasks.claim_outbox_event")
+    def test_completes_event_after_successful_processing(
+        self,
+        mock_claim,
+        mock_complete,
+        mock_process_payout,
+    ):
+        from uuid import uuid4
+
+        event = OutboxEvent.objects.create(
+            event_type="payout_requested",
+            payload={
+                "transaction_id": "550e8400-e29b-41d4-a716-446655440000"
+            },
+        )
+        processing_token = uuid4()
+        mock_claim.return_value = processing_token
+
+        process_outbox_event(event.id)
+
+        mock_complete.assert_called_once_with(
+            event_id=event.id,
+            processing_token=processing_token,
+        )
+        
+    
+    @patch("apps.payments.payout_services.process_payout")
+    @patch("apps.outbox.tasks.complete_outbox_event")
+    @patch("apps.outbox.tasks.claim_outbox_event")
+    def test_does_not_process_event_when_claim_fails(
+        self,
+        mock_claim,
+        mock_complete,
+        mock_process_payout,
+    ):
+        event = OutboxEvent.objects.create(
+            event_type="payout_requested",
+            payload={
+                "transaction_id": "550e8400-e29b-41d4-a716-446655440000"
+            },
+        )
+        mock_claim.return_value = None
+
+        process_outbox_event(event.id)
+
+        mock_process_payout.assert_not_called()
+        mock_complete.assert_not_called()
+        
+    
+    @patch("apps.payments.payout_services.process_payout")
+    @patch("apps.outbox.tasks.release_outbox_event")
+    @patch("apps.outbox.tasks.complete_outbox_event")
+    @patch("apps.outbox.tasks.claim_outbox_event")
+    def test_releases_event_when_processing_fails(
+        self,
+        mock_claim,
+        mock_complete,
+        mock_release,
+        mock_process_payout,
+    ):
+        from uuid import uuid4
+
+        event = OutboxEvent.objects.create(
+            event_type="payout_requested",
+            payload={
+                "transaction_id": "550e8400-e29b-41d4-a716-446655440000"
+            },
+        )
+        processing_token = uuid4()
+        mock_claim.return_value = processing_token
+        mock_process_payout.side_effect = RuntimeError(
+            "Simulated processing failure"
+        )
+
+        with self.assertRaises(RuntimeError):
+            process_outbox_event(event.id)
+
+        mock_release.assert_called_once_with(
+            event_id=event.id,
+            processing_token=processing_token,
+            error="Simulated processing failure",
+        )
+        mock_complete.assert_not_called()
+
