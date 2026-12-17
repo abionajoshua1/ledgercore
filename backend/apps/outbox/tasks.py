@@ -8,6 +8,7 @@ from apps.outbox.models import OutboxEvent
 logger = logging.getLogger(__name__)
 
 
+
 @shared_task(
     acks_late=True,
     reject_on_worker_lost=True,
@@ -22,6 +23,13 @@ def process_outbox_event(event_id):
             "event_type": event.event_type,
         },
     )
+
+    if event.event_type == "payout_requested":
+        from apps.payments.payout_services import process_payout
+
+        process_payout(
+            transaction_id=event.payload["transaction_id"],
+        )
 
 
 @shared_task
