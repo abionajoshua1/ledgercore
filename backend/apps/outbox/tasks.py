@@ -46,6 +46,10 @@ def process_outbox_event(event_id):
             process_payout(
                 transaction_id=event.payload["transaction_id"],
             )
+        else:
+            raise ValueError(
+                f"Unsupported outbox event type: {event.event_type}"
+            )
 
         complete_outbox_event(
             event_id=event.id,

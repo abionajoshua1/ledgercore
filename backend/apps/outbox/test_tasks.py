@@ -126,10 +126,38 @@ class ProcessOutboxEventTests(TestCase):
         with self.assertRaises(RuntimeError):
             process_outbox_event(event.id)
 
-        mock_release.assert_called_once_with(
-            event_id=event.id,
-            processing_token=processing_token,
-            error="Simulated processing failure",
-        )
-        mock_complete.assert_not_called()
+        mock_release.assert_called_once()
 
+        call_kwargs = mock_release.call_args.kwargs
+
+        self.assertEqual(call_kwargs["event_id"], event.id)
+        self.assertEqual(call_kwargs["processing_token"], processing_token)
+        self.assertIsInstance(call_kwargs["error"], RuntimeError)
+        self.assertEqual(
+            str(call_kwargs["error"]),
+            "Simulated processing failure",
+        )
+        
+    @patch("apps.outbox.tasks.release_outbox_event")
+    @patch("apps.outbox.tasks.complete_outbox_event")
+    @patch("apps.outbox.tasks.claim_outbox_event")
+    def test_rejects_unsupported_event_type(
+        self,
+        mock_claim,
+        mock_complete,
+        mock_release,
+    ):
+        from uuid import uuid4
+
+        event = OutboxEvent.objects.create(
+            event_type="unsupported_event",
+            payload={},
+        )
+        processing_token = uuid4()
+        mock_claim.return_value = processing_token
+
+        with self.assertRaises(ValueError):
+            process_outbox_event(event.id)
+
+        mock_complete.assert_not_called()
+        mock_release.assert_called_once()

@@ -1,0 +1,2388 @@
+LEDGERCORE AUDIT: audit-3-accounting-wallets.txt
+
+
+========== apps\accounting\__init__.py ==========
+
+
+========== apps\accounting\admin.py ==========
+from django.contrib import admin
+
+# Register your models here.
+
+
+========== apps\accounting\apps.py ==========
+from django.apps import AppConfig
+
+
+class AccountingConfig(AppConfig):
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "apps.accounting"
+
+
+========== apps\accounting\models.py ==========
+from django.db import models
+from django.core.validators import MinLengthValidator
+import uuid
+from django.conf import settings
+
+
+class Currency(models.Model):
+    currency_code = models.CharField(
+        max_length=3,
+        unique=True,
+        validators=[MinLengthValidator(3)],
+    )
+    currency_name = models.CharField(max_length=50)
+    minor_unit_exponent = models.PositiveSmallIntegerField()
+    enabled = models.BooleanField(default=True)
+
+    def __str__(self):
+        return f"{self.currency_name} ({self.currency_code})"
+
+class AccountType(models.TextChoices):
+    ASSET = 'ASSET', 'Asset'
+    LIABILITY = 'LIABILITY', 'Liability'
+    EQUITY = 'EQUITY', 'Equity'
+    INCOME = 'INCOME', 'Income'
+    EXPENSE = 'EXPENSE', 'Expense'
+
+class LedgerAccount(models.Model):
+    @property
+    def normal_side(self):
+        if self.account_type in [AccountType.ASSET, AccountType.EXPENSE]:
+            return "DEBIT"
+        elif self.account_type in [AccountType.LIABILITY, AccountType.EQUITY, AccountType.INCOME]:
+            return "CREDIT"
+        else:
+            return None
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    account_code = models.CharField(max_length=30)
+    account_name = models.CharField(max_length=100)
+    account_type = models.CharField(
+        max_length=20,
+        choices=AccountType.choices
+    )
+
+    currency = models.ForeignKey(Currency, on_delete=models.PROTECT)
+    is_system = models.BooleanField(default=False)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["currency", "account_code"],
+                name="unique_account_code_per_currency",
+            ),
+            models.UniqueConstraint(
+                fields=["id", "currency"],
+                name="unique_account_id_currency",
+            ),
+        ]
+
+class OperationType(models.TextChoices):
+    DEPOSIT = 'DEPOSIT', 'Deposit'
+    WITHDRAWAL = 'WITHDRAWAL', 'Withdrawal'
+    TRANSFER = 'TRANSFER', 'Transfer'
+
+class EntryDirection(models.TextChoices):
+    DEBIT = 'DEBIT', 'Debit'
+    CREDIT = 'CREDIT', 'Credit'
+
+class JournalEntry(models.Model):
+    id = models.UUIDField(
+        primary_key=True,
+        default=uuid.uuid4,
+        editable=False,
+    )
+    
+    transaction = models.ForeignKey(
+        "payments.Transaction",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="journal_entries",
+    )
+
+    reference = models.CharField(max_length=50, unique=True)
+    operation_type = models.CharField(
+        max_length=20,
+        choices=OperationType.choices
+    )
+    currency = models.ForeignKey(
+        Currency,
+        on_delete=models.PROTECT
+    )
+    description = models.CharField(max_length=255)
+    initiated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='initiated_journal_entries'
+    )
+    posted_at = models.DateTimeField(
+        null=True,
+        editable=False,
+    )
+
+    def __str__(self):
+        return self.reference
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["id", "currency"],
+                name="unique_entry_id_currency",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(operation_type__in=OperationType.values),
+                name="journal_entry_valid_operation_type",
+            ),
+            
+            models.UniqueConstraint(
+                fields=["transaction"],
+                condition=models.Q(transaction__isnull=False),
+                name="unique_journal_entry_per_transaction",
+            ),
+        ]
+
+class JournalLine(models.Model):
+    id = models.UUIDField(
+        primary_key=True,
+        default=uuid.uuid4,
+        editable=False,
+    )
+    entry = models.ForeignKey(
+        JournalEntry,
+        on_delete=models.PROTECT,
+        related_name='lines'
+    )
+    account = models.ForeignKey(
+        LedgerAccount,
+        on_delete=models.PROTECT,
+        related_name='journal_lines'
+    )
+    line_number = models.PositiveIntegerField()
+    direction = models.CharField(
+        max_length=6,
+        choices=EntryDirection.choices,
+    )
+    amount = models.PositiveBigIntegerField()
+    description = models.CharField(
+        max_length=255,
+        blank=True,
+        default=""
+    )
+    currency = models.ForeignKey(
+        Currency,
+        on_delete=models.PROTECT,
+    )
+
+    def __str__(self):
+        return f"{self.entry.reference} - Line {self.line_number}"
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["entry", "line_number"],
+                name="unique_line_number_per_entry",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(line_number__gte=1),
+                name="journal_line_number_at_least_one",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(amount__gt=0),
+                name="journal_line_amount_greater_than_zero",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(direction__in=EntryDirection.values),
+                name="journal_line_valid_direction",
+            ),
+        ]
+
+
+========== apps\accounting\services.py ==========
+from django.db import transaction
+
+from apps.accounting.models import (
+    EntryDirection,
+    JournalEntry,
+    JournalLine,
+    OperationType,
+)
+
+
+class JournalPostingError(Exception):
+    pass
+
+
+@transaction.atomic
+def create_journal_entry(
+    *,
+    reference,
+    operation_type,
+    currency,
+    description,
+    lines,
+    transaction_record=None,
+    initiated_by=None,
+):
+    lines = list(lines)
+
+    if len(lines) < 2:
+        raise JournalPostingError(
+            "A journal entry must contain at least two lines."
+        )
+
+    if operation_type not in OperationType.values:
+        raise JournalPostingError(
+            "Invalid journal operation type."
+        )
+
+    debit_total = 0
+    credit_total = 0
+
+    for line in lines:
+        account = line["account"]
+        
+        if not account.is_active:
+            raise JournalPostingError(
+                "Cannot post to an inactive ledger account."
+            )
+    
+        direction = line["direction"]
+        amount = line["amount"]
+
+        if account.currency_id != currency.pk:
+            raise JournalPostingError(
+                "Journal account currency must match entry currency."
+            )
+
+        if direction not in EntryDirection.values:
+            raise JournalPostingError(
+                "Invalid journal line direction."
+            )
+
+        if type(amount) is not int or amount <= 0:
+            raise JournalPostingError(
+                "Journal line amounts must be positive integers."
+            )
+
+        if direction == EntryDirection.DEBIT:
+            debit_total += amount
+        else:
+            credit_total += amount
+
+    if debit_total != credit_total:
+        raise JournalPostingError(
+            "Journal entry debits and credits must balance."
+        )
+
+    if transaction_record is not None:
+        if transaction_record.currency_id != currency.pk:
+            raise JournalPostingError(
+                "Transaction currency must match journal currency."
+            )
+
+        if transaction_record.type != operation_type:
+            raise JournalPostingError(
+                "Transaction type must match journal operation type."
+            )
+
+    entry = JournalEntry.objects.create(
+        transaction=transaction_record,
+        reference=reference,
+        operation_type=operation_type,
+        currency=currency,
+        description=description,
+        initiated_by=initiated_by,
+    )
+
+    for line_number, line in enumerate(lines, start=1):
+        JournalLine.objects.create(
+            entry=entry,
+            account=line["account"],
+            line_number=line_number,
+            direction=line["direction"],
+            amount=line["amount"],
+            description=line.get("description", ""),
+            currency=currency,
+        )
+
+    return entry
+
+
+========== apps\accounting\tests.py ==========
+from django.test import SimpleTestCase, TestCase, TransactionTestCase
+from apps.accounting.models import LedgerAccount, AccountType, Currency, JournalEntry, JournalLine, OperationType, EntryDirection
+from django.db import IntegrityError, transaction
+from django.db.models import ProtectedError
+
+from unittest.mock import patch
+from apps.accounting.services import (
+    JournalPostingError,
+    create_journal_entry,
+)
+
+
+class LedgerAccountTests(SimpleTestCase):
+
+    def test_normal_side(self):
+
+        test_cases = [
+            (AccountType.ASSET, "DEBIT"),
+            (AccountType.EXPENSE, "DEBIT"),
+            (AccountType.LIABILITY, "CREDIT"),
+            (AccountType.EQUITY, "CREDIT"),
+            (AccountType.INCOME, "CREDIT"),
+        ]
+
+        for account_type, expected in test_cases:
+            account = LedgerAccount(account_type=account_type)
+            actual = account.normal_side
+
+            self.assertEqual(actual, expected)
+
+class LedgerAccountDatabaseTests(TestCase):
+    def test_same_account_code_allowed_for_different_currencies(self):
+        ngn = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        usd = Currency.objects.create(
+            currency_code="USD",
+            currency_name="US Dollar",
+            minor_unit_exponent=2,
+        )
+
+        account_one = LedgerAccount.objects.create(
+            account_code="WALLET-001",
+            account_name="Customer Wallet NGN",
+            account_type=AccountType.LIABILITY,
+            currency=ngn,
+        )
+
+        account_two = LedgerAccount.objects.create(
+            account_code="WALLET-001",
+            account_name="Customer Wallet USD",
+            account_type=AccountType.LIABILITY,
+            currency=usd,
+        )
+
+    def test_duplicate_account_code_rejected_for_same_currency(self):
+        ngn = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        LedgerAccount.objects.create(
+            account_code="WALLET-001",
+            account_name="Customer Wallet 1",
+            account_type=AccountType.LIABILITY,
+            currency=ngn,
+        )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                LedgerAccount.objects.create(
+                    account_code="WALLET-001",
+                    account_name="Customer Wallet 2",
+                    account_type=AccountType.LIABILITY,
+                    currency=ngn,
+                )
+
+        actual = LedgerAccount.objects.count()
+        expected = 1
+
+        self.assertEqual(actual, expected)
+
+    def test_currency_cannot_be_deleted_while_referenced(self):
+        ngn = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        LedgerAccount.objects.create(
+            account_code="WALLET-001",
+            account_name="Customer Wallet NGN",
+            account_type=AccountType.LIABILITY,
+            currency=ngn,
+        )
+
+        with self.assertRaises(ProtectedError):
+            ngn.delete()
+
+        actual = Currency.objects.filter(currency_code="NGN").exists()
+        expected = True
+
+        self.assertEqual(actual, expected)
+
+class JournalEntryTests(TransactionTestCase):
+    def setUp(self):
+        self.ngn = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+        self.bank_account = LedgerAccount.objects.create(
+            account_code="BANK-001",
+            account_name="Settlement Bank",
+            account_type=AccountType.ASSET,
+            currency=self.ngn,
+        )
+        self.wallet_account = LedgerAccount.objects.create(
+            account_code="WALLET-001",
+            account_name="Customer Wallet",
+            account_type=AccountType.LIABILITY,
+            currency=self.ngn,
+        )
+
+    def test_balanced_journal_entry_commits_successfully(self):
+        with transaction.atomic():
+            self.entry = JournalEntry.objects.create(
+                reference="DEPOSIT-001",
+                operation_type=OperationType.DEPOSIT,
+                currency=self.ngn,
+                description="Customer wallet deposit",
+            )
+            JournalLine.objects.create(
+                entry=self.entry,
+                account=self.bank_account,
+                line_number=1,
+                direction=EntryDirection.DEBIT,
+                amount=10000,
+                currency=self.ngn,
+            )
+            JournalLine.objects.create(
+                entry=self.entry,
+                account=self.wallet_account,
+                line_number=2,
+                direction=EntryDirection.CREDIT,
+                amount=10000,
+                currency=self.ngn,
+            )
+        self.entry.refresh_from_db()
+
+        self.assertIsNotNone(self.entry.posted_at)
+        self.assertEqual(JournalLine.objects.filter(entry=self.entry).count(), 2)
+
+    def test_journal_entry_with_one_line_is_rejected(self):
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                entry = JournalEntry.objects.create(
+                    reference="DEPOSIT-002",
+                    operation_type=OperationType.DEPOSIT,
+                    currency=self.ngn,
+                    description="Customer wallet deposit",
+                )
+                JournalLine.objects.create(
+                    entry=entry,
+                    account=self.bank_account,
+                    line_number=1,
+                    direction=EntryDirection.DEBIT,
+                    amount=10000,
+                    currency=self.ngn,
+                )
+        self.assertFalse(
+            JournalEntry.objects.filter(reference="DEPOSIT-002").exists()
+        )
+
+    def test_unbalanced_journal_entry_is_rejected(self):
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                entry = JournalEntry.objects.create(
+                    reference="DEPOSIT-003",
+                    operation_type=OperationType.DEPOSIT,
+                    currency=self.ngn,
+                    description="Customer wallet deposit",
+                )
+                JournalLine.objects.create(
+                    entry=entry,
+                    account=self.bank_account,
+                    line_number=1,
+                    direction=EntryDirection.DEBIT,
+                    amount=10000,
+                    currency=self.ngn,
+                )
+                JournalLine.objects.create(
+                    entry=entry,
+                    account=self.wallet_account,
+                    line_number=2,
+                    direction=EntryDirection.CREDIT,
+                    amount=9000,
+                    currency=self.ngn,
+                )
+        self.assertFalse(
+            JournalEntry.objects.filter(reference="DEPOSIT-003").exists()
+        )
+
+    def test_posted_journal_entry_cannot_be_updated(self):
+        with transaction.atomic():
+            entry = JournalEntry.objects.create(
+                reference="DEPOSIT-004",
+                operation_type=OperationType.DEPOSIT,
+                currency=self.ngn,
+                description="Customer wallet deposit",
+            )
+            JournalLine.objects.create(
+                entry=entry,
+                account=self.bank_account,
+                line_number=1,
+                direction=EntryDirection.DEBIT,
+                amount=10000,
+                currency=self.ngn,
+            )
+            JournalLine.objects.create(
+                entry=entry,
+                account=self.wallet_account,
+                line_number=2,
+                direction=EntryDirection.CREDIT,
+                amount=10000,
+                currency=self.ngn,
+            )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                JournalEntry.objects.filter(
+                    reference="DEPOSIT-004"
+                ).update(description="Modified description")
+
+        entry.refresh_from_db()
+        self.assertEqual(entry.description, "Customer wallet deposit")
+
+    def test_posted_journal_entry_cannot_be_deleted(self):
+        with transaction.atomic():
+            entry = JournalEntry.objects.create(
+                reference="DEPOSIT-005",
+                operation_type=OperationType.DEPOSIT,
+                currency=self.ngn,
+                description="Customer wallet deposit",
+            )
+            JournalLine.objects.create(
+                entry=entry,
+                account=self.bank_account,
+                line_number=1,
+                direction=EntryDirection.DEBIT,
+                amount=10000,
+                currency=self.ngn,
+            )
+            JournalLine.objects.create(
+                entry=entry,
+                account=self.wallet_account,
+                line_number=2,
+                direction=EntryDirection.CREDIT,
+                amount=10000,
+                currency=self.ngn,
+            )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                JournalEntry.objects.filter(reference="DEPOSIT-005").delete()
+
+        self.assertTrue(
+            JournalEntry.objects.filter(reference="DEPOSIT-005").exists()
+        )
+
+    def test_posted_journal_line_cannot_be_updated(self):
+        with transaction.atomic():
+            entry = JournalEntry.objects.create(
+                reference="DEPOSIT-006",
+                operation_type=OperationType.DEPOSIT,
+                currency=self.ngn,
+                description="Customer wallet deposit",
+            )
+            debit_line = JournalLine.objects.create(
+                entry=entry,
+                account=self.bank_account,
+                line_number=1,
+                direction=EntryDirection.DEBIT,
+                amount=10000,
+                currency=self.ngn,
+            )
+            JournalLine.objects.create(
+                entry=entry,
+                account=self.wallet_account,
+                line_number=2,
+                direction=EntryDirection.CREDIT,
+                amount=10000,
+                currency=self.ngn,
+            )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                JournalLine.objects.filter(id=debit_line.id).update(amount=15000)
+
+        debit_line.refresh_from_db()
+        self.assertEqual(debit_line.amount, 10000)
+
+    def test_posted_journal_line_cannot_be_deleted(self):
+        with transaction.atomic():
+            entry = JournalEntry.objects.create(
+                reference="DEPOSIT-007",
+                operation_type=OperationType.DEPOSIT,
+                currency=self.ngn,
+                description="Customer wallet deposit",
+            )
+            debit_line = JournalLine.objects.create(
+                entry=entry,
+                account=self.bank_account,
+                line_number=1,
+                direction=EntryDirection.DEBIT,
+                amount=10000,
+                currency=self.ngn,
+            )
+            JournalLine.objects.create(
+                entry=entry,
+                account=self.wallet_account,
+                line_number=2,
+                direction=EntryDirection.CREDIT,
+                amount=10000,
+                currency=self.ngn,
+            )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                JournalLine.objects.filter(id=debit_line.id).delete()
+
+        self.assertTrue(
+            JournalLine.objects.filter(id=debit_line.id).exists()
+        )
+
+    def test_journal_line_currency_must_match_entry_currency(self):
+        usd = Currency.objects.create(
+            currency_code="USD",
+            currency_name="US Dollar",
+            minor_unit_exponent=2,
+        )
+        usd_account = LedgerAccount.objects.create(
+            account_code="BANK-USD-001",
+            account_name="Customer Wallet USD",
+            account_type=AccountType.ASSET,
+            currency=usd,
+        )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                entry = JournalEntry.objects.create(
+                    reference="DEPOSIT-008",
+                    operation_type=OperationType.DEPOSIT,
+                    currency=self.ngn,
+                    description="Customer wallet deposit",
+                )
+                JournalLine.objects.create(
+                    entry=entry,
+                    account=usd_account,
+                    line_number=1,
+                    direction=EntryDirection.DEBIT,
+                    amount=10000,
+                    currency=usd,
+                )
+        self.assertFalse(
+            JournalEntry.objects.filter(reference="DEPOSIT-008").exists()
+        )
+
+    def test_journal_line_currency_must_match_account_currency(self):
+        usd = Currency.objects.create(
+            currency_code="USD",
+            currency_name="US Dollar",
+            minor_unit_exponent=2,
+        )
+        usd_account = LedgerAccount.objects.create(
+            account_code="BANK-USD-002",
+            account_name="Customer Wallet USD",
+            account_type=AccountType.ASSET,
+            currency=usd,
+        )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                entry = JournalEntry.objects.create(
+                    reference="DEPOSIT-009",
+                    operation_type=OperationType.DEPOSIT,
+                    currency=self.ngn,
+                    description="Customer wallet deposit",
+                )
+                JournalLine.objects.create(
+                    entry=entry,
+                    account=usd_account,
+                    line_number=1,
+                    direction=EntryDirection.DEBIT,
+                    amount=10000,
+                    currency=self.ngn,
+                )
+        self.assertFalse(
+            JournalEntry.objects.filter(reference="DEPOSIT-009").exists()
+        )
+
+    def test_cannot_add_line_to_posted_journal_entry(self):
+        with transaction.atomic():
+            entry = JournalEntry.objects.create(
+                reference="DEPOSIT-010",
+                operation_type=OperationType.DEPOSIT,
+                currency=self.ngn,
+                description="Customer wallet deposit",
+            )
+            JournalLine.objects.create(
+                entry=entry,
+                account=self.bank_account,
+                line_number=1,
+                direction=EntryDirection.DEBIT,
+                amount=10000,
+                currency=self.ngn,
+            )
+            JournalLine.objects.create(
+                entry=entry,
+                account=self.wallet_account,
+                line_number=2,
+                direction=EntryDirection.CREDIT,
+                amount=10000,
+                currency=self.ngn,
+            )
+        with self.assertRaises(IntegrityError) as context:
+            with transaction.atomic():
+                JournalLine.objects.create(
+                    entry=entry,
+                    account=self.bank_account,
+                    line_number=3,
+                    direction=EntryDirection.CREDIT,
+                    amount=5000,
+                    currency=self.ngn,
+                )
+
+        self.assertIn(
+            "Cannot add lines to posted journal entry",
+            str(context.exception)
+        )
+        self.assertEqual(JournalLine.objects.filter(entry=entry).count(), 2)
+        
+class JournalPostingServiceTests(TransactionTestCase):
+
+    def setUp(self):
+        self.ngn = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        self.usd = Currency.objects.create(
+            currency_code="USD",
+            currency_name="US Dollar",
+            minor_unit_exponent=2,
+        )
+
+        self.bank_account = LedgerAccount.objects.create(
+            account_code="BANK-TEST",
+            account_name="Test Bank",
+            account_type=AccountType.ASSET,
+            currency=self.ngn,
+        )
+
+        self.wallet_account = LedgerAccount.objects.create(
+            account_code="WALLET-TEST",
+            account_name="Test Wallet",
+            account_type=AccountType.LIABILITY,
+            currency=self.ngn,
+        )
+
+        self.usd_account = LedgerAccount.objects.create(
+            account_code="USD-TEST",
+            account_name="USD Account",
+            account_type=AccountType.ASSET,
+            currency=self.usd,
+        )
+
+    def get_valid_lines(self):
+        return [
+            {
+                "account": self.bank_account,
+                "direction": EntryDirection.DEBIT,
+                "amount": 10000,
+            },
+            {
+                "account": self.wallet_account,
+                "direction": EntryDirection.CREDIT,
+                "amount": 10000,
+            },
+        ]
+
+    def create_entry(self, lines=None):
+        return create_journal_entry(
+            reference="TEST-JOURNAL-001",
+            operation_type=OperationType.DEPOSIT,
+            currency=self.ngn,
+            description="Test journal entry",
+            lines=lines if lines is not None else self.get_valid_lines(),
+        )
+
+    def test_balanced_journal_entry_posts_successfully(self):
+        entry = self.create_entry()
+
+        entry.refresh_from_db()
+
+        self.assertIsNotNone(entry.posted_at)
+        self.assertEqual(entry.lines.count(), 2)
+
+    def test_unbalanced_entry_is_rejected(self):
+        lines = self.get_valid_lines()
+        lines[1]["amount"] = 5000
+
+        with self.assertRaises(JournalPostingError):
+            self.create_entry(lines)
+
+        self.assertEqual(JournalEntry.objects.count(), 0)
+
+    def test_entry_with_fewer_than_two_lines_is_rejected(self):
+        lines = self.get_valid_lines()[:1]
+
+        with self.assertRaises(JournalPostingError):
+            self.create_entry(lines)
+
+        self.assertEqual(JournalEntry.objects.count(), 0)
+
+    def test_currency_mismatch_is_rejected(self):
+        lines = self.get_valid_lines()
+        lines[0]["account"] = self.usd_account
+
+        with self.assertRaises(JournalPostingError):
+            self.create_entry(lines)
+
+        self.assertEqual(JournalEntry.objects.count(), 0)
+
+    def test_invalid_direction_is_rejected(self):
+        lines = self.get_valid_lines()
+        lines[0]["direction"] = "INVALID"
+
+        with self.assertRaises(JournalPostingError):
+            self.create_entry(lines)
+
+        self.assertEqual(JournalEntry.objects.count(), 0)
+
+    def test_non_positive_or_non_integer_amount_is_rejected(self):
+        for amount in [0, -100, 1.5, True]:
+            with self.subTest(amount=amount):
+                lines = self.get_valid_lines()
+                lines[0]["amount"] = amount
+
+                with self.assertRaises(JournalPostingError):
+                    self.create_entry(lines)
+
+        self.assertEqual(JournalEntry.objects.count(), 0)
+
+    def test_inactive_account_is_rejected(self):
+        self.bank_account.is_active = False
+        self.bank_account.save(update_fields=["is_active"])
+
+        with self.assertRaises(JournalPostingError):
+            self.create_entry()
+
+        self.assertEqual(JournalEntry.objects.count(), 0)
+
+    def test_failure_during_line_creation_rolls_back_entry(self):
+        original_create = JournalLine.objects.create
+        calls = 0
+
+        def create_then_fail(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+
+            if calls == 1:
+                return original_create(*args, **kwargs)
+
+            raise RuntimeError("Simulated journal line failure")
+
+        with patch(
+            "apps.accounting.services.JournalLine.objects.create",
+            side_effect=create_then_fail,
+        ):
+            with self.assertRaises(RuntimeError):
+                self.create_entry()
+
+        self.assertEqual(JournalEntry.objects.count(), 0)
+        self.assertEqual(JournalLine.objects.count(), 0)
+
+
+========== apps\accounting\views.py ==========
+from django.shortcuts import render
+
+# Create your views here.
+
+
+========== apps\wallets\__init__.py ==========
+
+
+========== apps\wallets\admin.py ==========
+from django.contrib import admin
+
+# Register your models here.
+
+
+========== apps\wallets\apps.py ==========
+from django.apps import AppConfig
+
+
+class WalletsConfig(AppConfig):
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "apps.wallets"
+
+
+========== apps\wallets\models.py ==========
+import uuid
+
+from django.conf import settings
+from django.db import models
+from django.db.models import Q
+
+from apps.accounting.models import Currency, LedgerAccount
+
+
+class Wallet(models.Model):
+    class Status(models.TextChoices):
+        ACTIVE = "ACTIVE", "Active"
+        INACTIVE = "INACTIVE", "Inactive"
+        CLOSED = "CLOSED", "Closed"
+
+    id = models.UUIDField(
+        primary_key=True,
+        default=uuid.uuid4,
+        editable=False,
+    )
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="wallets",
+    )
+
+    currency = models.ForeignKey(
+        Currency,
+        on_delete=models.PROTECT,
+        related_name="wallets",
+    )
+
+    ledger_account = models.OneToOneField(
+        LedgerAccount,
+        on_delete=models.PROTECT,
+        related_name="wallet",
+    )
+
+    status = models.CharField(
+        max_length=10,
+        choices=Status.choices,
+        default=Status.ACTIVE,
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user", "currency"],
+                condition=~Q(status="CLOSED"),
+                name="uniq_nonclosed_wallet_per_user_currency",
+            ),
+            models.CheckConstraint(
+                condition=Q(status__in=["ACTIVE", "INACTIVE", "CLOSED"]),
+                name="wallet_status_valid",
+            ),
+        ]
+        
+class Hold(models.Model):
+    class Status(models.TextChoices):
+        ACTIVE = "ACTIVE", "Active"
+        CAPTURED = "CAPTURED", "Captured"
+        RELEASED = "RELEASED", "Released"
+
+    id = models.UUIDField(
+        primary_key=True,
+        default=uuid.uuid4,
+        editable=False,
+    )
+
+    wallet = models.ForeignKey(
+        Wallet,
+        on_delete=models.PROTECT,
+        related_name="holds",
+    )
+
+    transaction = models.ForeignKey(
+        "payments.Transaction",
+        on_delete=models.PROTECT,
+        related_name="holds",
+    )
+
+    amount = models.PositiveBigIntegerField()
+
+    status = models.CharField(
+        max_length=10,
+        choices=Status.choices,
+        default=Status.ACTIVE,
+    )
+
+    class Meta:
+        constraints = [  # noqa: RUF012
+            models.CheckConstraint(
+                condition=Q(amount__gt=0),
+                name="hold_amount_greater_than_zero",
+            ),
+            models.CheckConstraint(
+                condition=Q(status__in=["ACTIVE", "CAPTURED", "RELEASED"]),
+                name="hold_status_valid",
+            ),
+            models.UniqueConstraint(
+                fields=["transaction"],
+                name="uniq_hold_per_transaction",
+            ),
+        ]
+        
+
+class WalletTransferLimit(models.Model):
+    wallet = models.OneToOneField(
+        Wallet,
+        on_delete=models.PROTECT,
+        related_name="transfer_limits",
+    )
+
+    max_transaction_amount = models.PositiveBigIntegerField()
+    daily_amount_limit = models.PositiveBigIntegerField()
+    daily_transaction_limit = models.PositiveIntegerField()
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [  # noqa: RUF012
+            models.CheckConstraint(
+                condition=Q(max_transaction_amount__gt=0),
+                name="transfer_max_amount_positive",
+            ),
+            models.CheckConstraint(
+                condition=Q(daily_amount_limit__gt=0),
+                name="transfer_daily_amount_positive",
+            ),
+            models.CheckConstraint(
+                condition=Q(daily_transaction_limit__gt=0),
+                name="transfer_daily_count_positive",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    daily_amount_limit__gte=models.F(
+                        "max_transaction_amount"
+                    )
+                ),
+                name="transfer_daily_limit_gte_max_transaction",
+            ),
+        ]
+
+
+========== apps\wallets\services.py ==========
+import uuid
+
+from django.db import transaction, IntegrityError
+from django.contrib.auth import get_user_model
+
+from apps.accounting.models import AccountType, Currency, LedgerAccount, JournalLine
+
+from django.db.models import Sum, Q
+
+from apps.wallets.models import Wallet, Hold, WalletTransferLimit
+
+User = get_user_model()
+
+class WalletCreationError(Exception):
+    pass
+
+@transaction.atomic
+def create_wallet(*, user, currency):
+    user = User.objects.select_for_update().get(pk=user.pk)
+    currency = Currency.objects.get(pk=currency.pk)
+
+    if not currency.enabled:
+        raise WalletCreationError("This currency is currently unavailable.")
+
+    existing_wallet = Wallet.objects.filter(
+        user=user,
+        currency=currency,
+    ).exclude(
+        status=Wallet.Status.CLOSED
+    ).exists()
+
+    if existing_wallet:
+        raise WalletCreationError(
+            "You already have a wallet in this currency."
+        )
+
+    wallet_id = uuid.uuid4()
+
+    try:
+        with transaction.atomic():
+            ledger_account = LedgerAccount.objects.create(
+                account_code=f"WALLET-{wallet_id.hex[:20]}",
+                account_name=f"Customer Wallet {wallet_id.hex[:12].upper()}",
+                account_type=AccountType.LIABILITY,
+                currency=currency,
+            )
+
+            wallet = Wallet.objects.create(
+                id=wallet_id,
+                user=user,
+                currency=currency,
+                ledger_account=ledger_account,
+            )
+
+    except IntegrityError as exc:
+        cause = exc.__cause__
+        constraint_name = getattr(
+            getattr(cause, "diag", None),
+            "constraint_name",
+            None,
+        )
+
+        if constraint_name == "uniq_nonclosed_wallet_per_user_currency":
+            raise WalletCreationError(
+                "You already have a wallet in this currency."
+            ) from exc
+
+        raise
+
+    return wallet
+
+def get_wallet_balance(*, wallet):
+    journal_lines = JournalLine.objects.filter(
+        account_id=wallet.ledger_account_id,
+        entry__posted_at__isnull=False,
+    )
+
+    totals = journal_lines.aggregate(
+        total_credits=Sum(
+            "amount",
+            filter=Q(direction="CREDIT"),
+        ),
+        total_debits=Sum(
+            "amount",
+            filter=Q(direction="DEBIT"),
+        ),
+    )
+
+    total_credits = totals.get("total_credits") or 0
+    total_debits = totals.get("total_debits") or 0
+
+    return total_credits - total_debits
+    
+def get_wallet_available_balance(*, wallet):
+    ledger_balance = get_wallet_balance(wallet=wallet)
+
+    active_holds = Hold.objects.filter(
+        wallet=wallet,
+        status=Hold.Status.ACTIVE,
+    ).aggregate(
+        total=Sum("amount")
+    )["total"] or 0
+
+    return ledger_balance - active_holds
+
+class WalletLifecycleError(Exception):
+    pass
+
+@transaction.atomic
+def deactivate_wallet(*, wallet):
+    wallet = Wallet.objects.select_for_update().get(pk=wallet.pk)
+
+    if wallet.status == Wallet.Status.INACTIVE:
+        raise WalletLifecycleError("This wallet is already inactive.")
+
+    if wallet.status == Wallet.Status.CLOSED:
+        raise WalletLifecycleError("A closed wallet cannot be deactivated.")
+
+    wallet.status = Wallet.Status.INACTIVE
+    wallet.save(update_fields=["status"])
+
+    return wallet
+
+@transaction.atomic
+def reactivate_wallet(*, wallet):
+    wallet = Wallet.objects.select_for_update().get(pk=wallet.pk)
+
+    if wallet.status == Wallet.Status.ACTIVE:
+        raise WalletLifecycleError("This wallet is already active.")
+
+    if wallet.status == Wallet.Status.CLOSED:
+        raise WalletLifecycleError("A closed wallet cannot be reactivated.")
+
+    wallet.status = Wallet.Status.ACTIVE
+    wallet.save(update_fields=["status"])
+
+    return wallet
+
+@transaction.atomic
+def close_wallet(*, wallet):
+    wallet = Wallet.objects.select_for_update().get(pk=wallet.pk)
+
+    if wallet.status == Wallet.Status.CLOSED:
+        raise WalletLifecycleError("This wallet is already closed.")
+
+    balance = get_wallet_balance(wallet=wallet)
+
+    if balance != 0:
+        raise WalletLifecycleError(
+            "A wallet with a non-zero balance cannot be closed."
+        )
+
+    wallet.status = Wallet.Status.CLOSED
+    wallet.save(update_fields=["status"])
+
+    return wallet
+
+
+
+class WalletTransferLimitConfigurationError(Exception):
+    pass
+
+
+@transaction.atomic
+def configure_wallet_transfer_limits(
+    *,
+    wallet,
+    max_transaction_amount,
+    daily_amount_limit,
+    daily_transaction_limit,
+):
+    values = {
+        "max_transaction_amount": max_transaction_amount,
+        "daily_amount_limit": daily_amount_limit,
+        "daily_transaction_limit": daily_transaction_limit,
+    }
+
+    for field, value in values.items():
+        if type(value) is not int or value <= 0:
+            raise WalletTransferLimitConfigurationError(
+                f"{field} must be a positive integer."
+            )
+
+    if daily_amount_limit < max_transaction_amount:
+        raise WalletTransferLimitConfigurationError(
+            "Daily amount limit cannot be lower than the maximum transaction amount."
+        )
+
+    locked_wallet = Wallet.objects.select_for_update().get(
+        pk=wallet.pk,
+    )
+
+    if locked_wallet.status == Wallet.Status.CLOSED:
+        raise WalletTransferLimitConfigurationError(
+            "Cannot configure transfer limits for a closed wallet."
+        )
+
+    limits, _ = WalletTransferLimit.objects.update_or_create(
+        wallet=locked_wallet,
+        defaults=values,
+    )
+
+    return limits
+
+
+========== apps\wallets\tests.py ==========
+from django.test import TestCase
+from django.contrib.auth import get_user_model
+from django.db import IntegrityError, transaction
+
+from apps.accounting.models import Currency, LedgerAccount, AccountType, JournalEntry, JournalLine, OperationType, EntryDirection
+from apps.wallets.models import Wallet, Hold, WalletTransferLimit
+
+from apps.wallets.services import close_wallet, create_wallet as create_wallet_service, WalletCreationError, get_wallet_available_balance, get_wallet_balance, reactivate_wallet
+from unittest.mock import patch
+
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+from django.db import close_old_connections
+from django.test import TransactionTestCase
+
+from apps.wallets.services import (
+    deactivate_wallet,
+    WalletLifecycleError,
+    configure_wallet_transfer_limits,
+    WalletTransferLimitConfigurationError,
+)
+
+from apps.payments.models import Transaction
+
+User = get_user_model()
+
+
+class WalletDatabaseTests(TestCase):
+
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="joshua",
+            password="test-password",
+        )
+
+        self.ngn = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        self.usd = Currency.objects.create(
+            currency_code="USD",
+            currency_name="US Dollar",
+            minor_unit_exponent=2,
+        )
+
+        self.liability_account = LedgerAccount.objects.create(
+            account_code="WALLET-001",
+            account_name="Joshua NGN Wallet",
+            account_type=AccountType.LIABILITY,
+            currency=self.ngn,
+        )
+
+    def create_wallet(self, currency=None, ledger_account=None, status=None):
+        return Wallet.objects.create(
+            user=self.user,
+            currency=currency or self.ngn,
+            ledger_account=ledger_account or self.liability_account,
+            **({"status": status} if status else {}),
+        )
+
+    def test_wallet_with_matching_currency_and_liability_account_is_created(self):
+        wallet = self.create_wallet()
+
+        self.assertEqual(wallet.currency, self.ngn)
+        self.assertEqual(wallet.ledger_account, self.liability_account)
+        self.assertEqual(wallet.status, Wallet.Status.ACTIVE)
+
+    def test_wallet_rejects_ledger_account_with_different_currency(self):
+        usd_account = LedgerAccount.objects.create(
+            account_code="WALLET-USD-001",
+            account_name="Joshua USD Wallet",
+            account_type=AccountType.LIABILITY,
+            currency=self.usd,
+        )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                self.create_wallet(
+                    currency=self.ngn,
+                    ledger_account=usd_account,
+                )
+
+        self.assertEqual(Wallet.objects.count(), 0)
+
+    def test_wallet_rejects_non_liability_ledger_account(self):
+        asset_account = LedgerAccount.objects.create(
+            account_code="BANK-001",
+            account_name="Settlement Bank",
+            account_type=AccountType.ASSET,
+            currency=self.ngn,
+        )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                self.create_wallet(ledger_account=asset_account)
+
+        self.assertEqual(Wallet.objects.count(), 0)
+
+    def test_linked_ledger_account_cannot_change_from_liability(self):
+        self.create_wallet()
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                LedgerAccount.objects.filter(
+                    id=self.liability_account.id
+                ).update(account_type=AccountType.ASSET)
+
+        self.liability_account = LedgerAccount.objects.get(
+            id=self.liability_account.id
+        )
+
+        self.assertEqual(
+            self.liability_account.account_type,
+            AccountType.LIABILITY,
+        )
+
+    def test_duplicate_non_closed_wallet_is_rejected(self):
+        self.create_wallet()
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                self.create_wallet()
+
+        self.assertEqual(Wallet.objects.count(), 1)
+
+    def test_inactive_wallet_still_prevents_duplicate(self):
+        self.create_wallet(status=Wallet.Status.INACTIVE)
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                self.create_wallet()
+
+        self.assertEqual(Wallet.objects.count(), 1)
+
+    def test_closed_wallet_allows_new_wallet_in_same_currency(self):
+        self.create_wallet(status=Wallet.Status.CLOSED)
+
+        new_account = LedgerAccount.objects.create(
+            account_code="WALLET-002",
+            account_name="Joshua New NGN Wallet",
+            account_type=AccountType.LIABILITY,
+            currency=self.ngn,
+        )
+
+        new_wallet = self.create_wallet(ledger_account=new_account)
+
+        self.assertEqual(Wallet.objects.count(), 2)
+        self.assertEqual(new_wallet.status, Wallet.Status.ACTIVE)
+        
+    def test_create_wallet_service_creates_wallet_and_liability_account(self):
+        wallet = create_wallet_service(
+            user=self.user,
+            currency=self.ngn,
+        )
+
+        self.assertEqual(wallet.user, self.user)
+        self.assertEqual(wallet.currency, self.ngn)
+        self.assertEqual(wallet.status, Wallet.Status.ACTIVE)
+
+        self.assertEqual(
+            wallet.ledger_account.account_type,
+            AccountType.LIABILITY,
+        )
+
+        self.assertEqual(
+            wallet.ledger_account.currency,
+            self.ngn,
+        )
+        
+    def test_create_wallet_rejects_disabled_currency(self):
+        self.usd.enabled = False
+        self.usd.save(update_fields=["enabled"])
+
+        wallet_count_before = Wallet.objects.count()
+        account_count_before = LedgerAccount.objects.count()
+
+        with self.assertRaises(WalletCreationError):
+            create_wallet_service(
+                user=self.user,
+                currency=self.usd,
+            )
+
+        self.assertEqual(Wallet.objects.count(), wallet_count_before)
+        self.assertEqual(LedgerAccount.objects.count(), account_count_before)
+
+
+    def test_create_wallet_rejects_duplicate_and_creates_no_orphan_account(self):
+        create_wallet_service(
+            user=self.user,
+            currency=self.ngn,
+        )
+
+        account_count_before = LedgerAccount.objects.count()
+
+        with self.assertRaises(WalletCreationError):
+            create_wallet_service(
+                user=self.user,
+                currency=self.ngn,
+            )
+
+        self.assertEqual(Wallet.objects.count(), 1)
+        self.assertEqual(LedgerAccount.objects.count(), account_count_before)
+        
+    def test_ledger_account_is_rolled_back_when_wallet_creation_fails(self):
+        account_count_before = LedgerAccount.objects.count()
+        wallet_count_before = Wallet.objects.count()
+
+        with patch(
+            "apps.wallets.services.Wallet.objects.create",
+            side_effect=IntegrityError("Simulated wallet creation failure"),
+        ):
+            with self.assertRaises(IntegrityError):
+                create_wallet_service(
+                    user=self.user,
+                    currency=self.ngn,
+                )
+
+        self.assertEqual(
+            LedgerAccount.objects.count(),
+            account_count_before,
+        )
+
+        self.assertEqual(
+            Wallet.objects.count(),
+            wallet_count_before,
+        )
+        
+    def test_new_wallet_has_zero_balance(self):
+        wallet = create_wallet_service(
+            user=self.user,
+            currency=self.ngn,
+        )
+
+        balance = get_wallet_balance(wallet=wallet)
+
+        self.assertEqual(balance, 0)
+ 
+class WalletCreationConcurrencyTests(TransactionTestCase):
+
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="concurrent_user",
+            password="test-password",
+        )
+
+        self.currency = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+    def test_concurrent_requests_cannot_create_duplicate_wallets(self):
+        barrier = Barrier(2)
+
+        def create_wallet_concurrently():
+            close_old_connections()
+
+            try:
+                user = User.objects.get(pk=self.user.pk)
+                currency = Currency.objects.get(pk=self.currency.pk)
+
+                # Make both threads start wallet creation together.
+                barrier.wait(timeout=10)
+
+                try:
+                    create_wallet_service(
+                        user=user,
+                        currency=currency,
+                    )
+                    return "created"
+
+                except WalletCreationError:
+                    return "duplicate"
+
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [
+                executor.submit(create_wallet_concurrently)
+                for _ in range(2)
+            ]
+
+            results = [future.result(timeout=30) for future in futures]
+
+        self.assertCountEqual(
+            results,
+            ["created", "duplicate"],
+        )
+
+        self.assertEqual(
+            Wallet.objects.filter(
+                user=self.user,
+                currency=self.currency,
+            ).count(),
+            1,
+        )
+
+        self.assertEqual(LedgerAccount.objects.count(), 1)
+        
+class WalletBalanceTests(TransactionTestCase):
+
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="balance_user",
+            password="test-password",
+        )
+
+        self.ngn = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        self.wallet = create_wallet_service(
+            user=self.user,
+            currency=self.ngn,
+        )
+
+    def test_wallet_balance_reflects_credits_and_debits(self):
+        settlement_account = LedgerAccount.objects.create(
+            account_code="SETTLEMENT-NGN-001",
+            account_name="NGN Settlement Account",
+            account_type=AccountType.ASSET,
+            currency=self.ngn,
+        )
+
+        with transaction.atomic():
+            deposit = JournalEntry.objects.create(
+                reference="DEP-TEST-001",
+                operation_type=OperationType.DEPOSIT,
+                currency=self.ngn,
+                description="Test deposit",
+                initiated_by=self.user,
+            )
+
+            JournalLine.objects.create(
+                entry=deposit,
+                account=self.wallet.ledger_account,
+                line_number=1,
+                direction=EntryDirection.CREDIT,
+                amount=10000,
+                currency=self.ngn,
+            )
+
+            JournalLine.objects.create(
+                entry=deposit,
+                account=settlement_account,
+                line_number=2,
+                direction=EntryDirection.DEBIT,
+                amount=10000,
+                currency=self.ngn,
+            )
+
+            withdrawal = JournalEntry.objects.create(
+                reference="WD-TEST-001",
+                operation_type=OperationType.WITHDRAWAL,
+                currency=self.ngn,
+                description="Test withdrawal",
+                initiated_by=self.user,
+            )
+
+            JournalLine.objects.create(
+                entry=withdrawal,
+                account=self.wallet.ledger_account,
+                line_number=1,
+                direction=EntryDirection.DEBIT,
+                amount=3000,
+                currency=self.ngn,
+            )
+
+            JournalLine.objects.create(
+                entry=withdrawal,
+                account=settlement_account,
+                line_number=2,
+                direction=EntryDirection.CREDIT,
+                amount=3000,
+                currency=self.ngn,
+            )
+
+        balance = get_wallet_balance(wallet=self.wallet)
+
+        self.assertEqual(balance, 7000)
+        
+    def test_wallet_balance_excludes_unposted_journal_entries(self):
+        settlement_account = LedgerAccount.objects.create(
+            account_code="SETTLEMENT-NGN-002",
+            account_name="NGN Settlement Account",
+            account_type=AccountType.ASSET,
+            currency=self.ngn,
+        )
+
+        with transaction.atomic():
+            deposit = JournalEntry.objects.create(
+                reference="DEP-TEST-002",
+                operation_type=OperationType.DEPOSIT,
+                currency=self.ngn,
+                description="Test deposit",
+                initiated_by=self.user,
+            )
+
+            JournalLine.objects.create(
+                entry=deposit,
+                account=self.wallet.ledger_account,
+                line_number=1,
+                direction=EntryDirection.CREDIT,
+                amount=5000,
+                currency=self.ngn,
+            )
+
+            JournalLine.objects.create(
+                entry=deposit,
+                account=settlement_account,
+                line_number=2,
+                direction=EntryDirection.DEBIT,
+                amount=5000,
+                currency=self.ngn,
+            )
+
+            self.assertIsNone(deposit.posted_at)
+            self.assertEqual(
+                get_wallet_balance(wallet=self.wallet),
+                0,
+            )
+
+        deposit.refresh_from_db()
+
+        self.assertIsNotNone(deposit.posted_at)
+        self.assertEqual(
+            get_wallet_balance(wallet=self.wallet),
+            5000,
+        )
+        
+    def test_wallet_balance_is_isolated_to_its_ledger_account(self):
+        second_user = User.objects.create_user(
+            username="second_balance_user",
+            password="test-password",
+        )
+
+        second_wallet = create_wallet_service(
+            user=second_user,
+            currency=self.ngn,
+        )
+
+        settlement_account = LedgerAccount.objects.create(
+            account_code="SETTLEMENT-NGN-003",
+            account_name="NGN Settlement Account",
+            account_type=AccountType.ASSET,
+            currency=self.ngn,
+        )
+
+        with transaction.atomic():
+            first_deposit = JournalEntry.objects.create(
+                reference="DEP-ISOLATION-001",
+                operation_type=OperationType.DEPOSIT,
+                currency=self.ngn,
+                description="First customer deposit",
+                initiated_by=self.user,
+            )
+
+            JournalLine.objects.create(
+                entry=first_deposit,
+                account=self.wallet.ledger_account,
+                line_number=1,
+                direction=EntryDirection.CREDIT,
+                amount=5000,
+                currency=self.ngn,
+            )
+
+            JournalLine.objects.create(
+                entry=first_deposit,
+                account=settlement_account,
+                line_number=2,
+                direction=EntryDirection.DEBIT,
+                amount=5000,
+                currency=self.ngn,
+            )
+
+            second_deposit = JournalEntry.objects.create(
+                reference="DEP-ISOLATION-002",
+                operation_type=OperationType.DEPOSIT,
+                currency=self.ngn,
+                description="Second customer deposit",
+                initiated_by=second_user,
+            )
+
+            JournalLine.objects.create(
+                entry=second_deposit,
+                account=second_wallet.ledger_account,
+                line_number=1,
+                direction=EntryDirection.CREDIT,
+                amount=9000,
+                currency=self.ngn,
+            )
+
+            JournalLine.objects.create(
+                entry=second_deposit,
+                account=settlement_account,
+                line_number=2,
+                direction=EntryDirection.DEBIT,
+                amount=9000,
+                currency=self.ngn,
+            )
+
+        self.assertEqual(
+            get_wallet_balance(wallet=self.wallet),
+            5000,
+        )
+
+        self.assertEqual(
+            get_wallet_balance(wallet=second_wallet),
+            9000,
+        )
+        
+    def test_inactive_and_closed_wallets_retain_their_balance(self):
+        settlement_account = LedgerAccount.objects.create(
+            account_code="SETTLEMENT-NGN-004",
+            account_name="NGN Settlement Account",
+            account_type=AccountType.ASSET,
+            currency=self.ngn,
+        )
+
+        with transaction.atomic():
+            deposit = JournalEntry.objects.create(
+                reference="DEP-LIFECYCLE-001",
+                operation_type=OperationType.DEPOSIT,
+                currency=self.ngn,
+                description="Wallet lifecycle test deposit",
+                initiated_by=self.user,
+            )
+
+            JournalLine.objects.create(
+                entry=deposit,
+                account=self.wallet.ledger_account,
+                line_number=1,
+                direction=EntryDirection.CREDIT,
+                amount=12000,
+                currency=self.ngn,
+            )
+
+            JournalLine.objects.create(
+                entry=deposit,
+                account=settlement_account,
+                line_number=2,
+                direction=EntryDirection.DEBIT,
+                amount=12000,
+                currency=self.ngn,
+            )
+
+        self.wallet.status = Wallet.Status.INACTIVE
+        self.wallet.save(update_fields=["status"])
+
+        self.assertEqual(
+            get_wallet_balance(wallet=self.wallet),
+            12000,
+        )
+
+        self.wallet.status = Wallet.Status.CLOSED
+        self.wallet.save(update_fields=["status"])
+
+        self.assertEqual(
+            get_wallet_balance(wallet=self.wallet),
+            12000,
+        )
+        
+class WalletLifecycleTests(TransactionTestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="lifecycle_user",
+            password="test-password",
+        )
+
+        self.ngn = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        self.wallet = create_wallet_service(
+            user=self.user,
+            currency=self.ngn,
+        )
+    def test_active_wallet_can_be_deactivated(self):
+        deactivate_wallet(wallet=self.wallet)
+
+        self.wallet.refresh_from_db()
+
+        self.assertEqual(
+            self.wallet.status,
+            Wallet.Status.INACTIVE,
+        )
+        
+    def test_already_inactive_wallet_cannot_be_deactivated(self):
+        self.wallet.status = Wallet.Status.INACTIVE
+        self.wallet.save(update_fields=["status"])
+
+        with self.assertRaises(WalletLifecycleError):
+            deactivate_wallet(wallet=self.wallet)
+
+        self.wallet.refresh_from_db()
+
+        self.assertEqual(
+            self.wallet.status,
+            Wallet.Status.INACTIVE,
+        )
+        
+    def test_closed_wallet_cannot_be_deactivated(self):
+        self.wallet.status = Wallet.Status.CLOSED
+        self.wallet.save(update_fields=["status"])
+
+        with self.assertRaises(WalletLifecycleError):
+            deactivate_wallet(wallet=self.wallet)
+
+        self.wallet.refresh_from_db()
+
+        self.assertEqual(
+            self.wallet.status,
+            Wallet.Status.CLOSED,
+        )
+        
+    def test_funded_wallet_can_be_deactivated(self):
+        settlement_account = LedgerAccount.objects.create(
+            account_code="SETTLEMENT-NGN-005",
+            account_name="NGN Settlement Account",
+            account_type=AccountType.ASSET,
+            currency=self.ngn,
+        )
+
+        with transaction.atomic():
+            deposit = JournalEntry.objects.create(
+                reference="DEP-LIFECYCLE-002",
+                operation_type=OperationType.DEPOSIT,
+                currency=self.ngn,
+                description="Wallet lifecycle test deposit",
+                initiated_by=self.user,
+            )
+
+            JournalLine.objects.create(
+                entry=deposit,
+                account=self.wallet.ledger_account,
+                line_number=1,
+                direction=EntryDirection.CREDIT,
+                amount=15000,
+                currency=self.ngn,
+            )
+
+            JournalLine.objects.create(
+                entry=deposit,
+                account=settlement_account,
+                line_number=2,
+                direction=EntryDirection.DEBIT,
+                amount=15000,
+                currency=self.ngn,
+            )
+
+        deactivate_wallet(wallet=self.wallet)
+
+        self.wallet.refresh_from_db()
+
+        self.assertEqual(
+            self.wallet.status,
+            Wallet.Status.INACTIVE,
+        )
+
+        self.assertEqual(
+            get_wallet_balance(wallet=self.wallet),
+            15000,
+        )
+        
+    def test_inactive_wallet_can_be_reactivated(self):
+        self.wallet.status = Wallet.Status.INACTIVE
+        self.wallet.save(update_fields=["status"])
+
+        reactivate_wallet(wallet=self.wallet)
+
+        self.wallet.refresh_from_db()
+
+        self.assertEqual(
+            self.wallet.status,
+            Wallet.Status.ACTIVE,
+        )
+
+    def test_active_wallet_cannot_be_reactivated(self):
+        with self.assertRaises(WalletLifecycleError):
+            reactivate_wallet(wallet=self.wallet)
+
+        self.wallet.refresh_from_db()
+
+        self.assertEqual(
+            self.wallet.status,
+            Wallet.Status.ACTIVE,
+        )
+
+    def test_closed_wallet_cannot_be_reactivated(self):
+        self.wallet.status = Wallet.Status.CLOSED
+        self.wallet.save(update_fields=["status"])
+
+        with self.assertRaises(WalletLifecycleError):
+            reactivate_wallet(wallet=self.wallet)
+
+        self.wallet.refresh_from_db()
+
+        self.assertEqual(
+            self.wallet.status,
+            Wallet.Status.CLOSED,
+        )
+        
+    def test_active_wallet_can_be_closed(self):
+        close_wallet(wallet=self.wallet)
+
+        self.wallet.refresh_from_db()
+
+        self.assertEqual(
+            self.wallet.status,
+            Wallet.Status.CLOSED,
+        )
+        
+    def test_inactive_wallet_can_be_closed(self):
+        self.wallet.status = Wallet.Status.INACTIVE
+        self.wallet.save(update_fields=["status"])
+
+        close_wallet(wallet=self.wallet)
+
+        self.wallet.refresh_from_db()
+
+        self.assertEqual(
+            self.wallet.status,
+            Wallet.Status.CLOSED,
+        )
+        
+    def test_wallet_with_non_zero_balance_cannot_be_closed(self):
+        settlement_account = LedgerAccount.objects.create(
+            account_code="SETTLEMENT-NGN-006",
+            account_name="NGN Settlement Account",
+            account_type=AccountType.ASSET,
+            currency=self.ngn,
+        )
+
+        with transaction.atomic():
+            deposit = JournalEntry.objects.create(
+                reference="DEP-LIFECYCLE-003",
+                operation_type=OperationType.DEPOSIT,
+                currency=self.ngn,
+                description="Wallet lifecycle test deposit",
+                initiated_by=self.user,
+            )
+
+            JournalLine.objects.create(
+                entry=deposit,
+                account=self.wallet.ledger_account,
+                line_number=1,
+                direction=EntryDirection.CREDIT,
+                amount=20000,
+                currency=self.ngn,
+            )
+
+            JournalLine.objects.create(
+                entry=deposit,
+                account=settlement_account,
+                line_number=2,
+                direction=EntryDirection.DEBIT,
+                amount=20000,
+                currency=self.ngn,
+            )
+
+        with self.assertRaises(WalletLifecycleError):
+            close_wallet(wallet=self.wallet)
+
+        self.wallet.refresh_from_db()
+
+        self.assertEqual(
+            self.wallet.status,
+            Wallet.Status.ACTIVE,
+        )
+
+        self.assertEqual(
+            get_wallet_balance(wallet=self.wallet),
+            20000,
+        )
+        
+    def test_closed_wallet_cannot_be_closed_again(self):
+        self.wallet.status = Wallet.Status.CLOSED
+        self.wallet.save(update_fields=["status"])
+
+        with self.assertRaises(WalletLifecycleError):
+            close_wallet(wallet=self.wallet)
+
+        self.wallet.refresh_from_db()
+
+        self.assertEqual(
+            self.wallet.status,
+            Wallet.Status.CLOSED,
+        )
+        
+def test_closing_wallet_preserves_historical_ledger_records(self):
+    settlement_account = LedgerAccount.objects.create(
+        account_code="SETTLEMENT-NGN-007",
+        account_name="NGN Settlement Account",
+        account_type=AccountType.ASSET,
+        currency=self.ngn,
+    )
+
+    with transaction.atomic():
+        deposit = JournalEntry.objects.create(
+            reference="DEP-LIFECYCLE-004",
+            operation_type=OperationType.DEPOSIT,
+            currency=self.ngn,
+            description="Wallet closure history test deposit",
+            initiated_by=self.user,
+        )
+
+        JournalLine.objects.create(
+            entry=deposit,
+            account=self.wallet.ledger_account,
+            line_number=1,
+            direction=EntryDirection.CREDIT,
+            amount=15000,
+            currency=self.ngn,
+        )
+
+        JournalLine.objects.create(
+            entry=deposit,
+            account=settlement_account,
+            line_number=2,
+            direction=EntryDirection.DEBIT,
+            amount=15000,
+            currency=self.ngn,
+        )
+
+        withdrawal = JournalEntry.objects.create(
+            reference="WDR-LIFECYCLE-004",
+            operation_type=OperationType.WITHDRAWAL,
+            currency=self.ngn,
+            description="Wallet closure history test withdrawal",
+            initiated_by=self.user,
+        )
+
+        JournalLine.objects.create(
+            entry=withdrawal,
+            account=self.wallet.ledger_account,
+            line_number=1,
+            direction=EntryDirection.DEBIT,
+            amount=15000,
+            currency=self.ngn,
+        )
+
+        JournalLine.objects.create(
+            entry=withdrawal,
+            account=settlement_account,
+            line_number=2,
+            direction=EntryDirection.CREDIT,
+            amount=15000,
+            currency=self.ngn,
+        )
+
+    self.assertEqual(get_wallet_balance(wallet=self.wallet), 0)
+
+    close_wallet(wallet=self.wallet)
+
+    self.wallet.refresh_from_db()
+
+    self.assertEqual(self.wallet.status, Wallet.Status.CLOSED)
+    self.assertTrue(JournalEntry.objects.filter(pk=deposit.pk).exists())
+    self.assertTrue(JournalEntry.objects.filter(pk=withdrawal.pk).exists())
+    self.assertEqual(JournalLine.objects.filter(entry=deposit).count(), 2)
+    self.assertEqual(JournalLine.objects.filter(entry=withdrawal).count(), 2)
+    self.assertEqual(get_wallet_balance(wallet=self.wallet), 0)
+    
+class WalletAvailableBalanceTests(TransactionTestCase):
+
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="available_balance_user",
+            password="test-password",
+        )
+
+        self.ngn = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        self.wallet = create_wallet_service(
+            user=self.user,
+            currency=self.ngn,
+        )
+
+        self.settlement_account = LedgerAccount.objects.create(
+            account_code="SETTLEMENT-AVAILABLE-001",
+            account_name="Available Balance Settlement",
+            account_type=AccountType.ASSET,
+            currency=self.ngn,
+        )
+
+        with transaction.atomic():
+            entry = JournalEntry.objects.create(
+                reference="AVAILABLE-DEP-001",
+                operation_type=OperationType.DEPOSIT,
+                currency=self.ngn,
+                description="Initial wallet funding",
+                initiated_by=self.user,
+            )
+
+            JournalLine.objects.create(
+                entry=entry,
+                account=self.wallet.ledger_account,
+                line_number=1,
+                direction=EntryDirection.CREDIT,
+                amount=10000,
+                currency=self.ngn,
+            )
+
+            JournalLine.objects.create(
+                entry=entry,
+                account=self.settlement_account,
+                line_number=2,
+                direction=EntryDirection.DEBIT,
+                amount=10000,
+                currency=self.ngn,
+            )
+
+    def create_hold(self, *, status, amount=3000, reference="HOLD-001"):
+        payment = Transaction.objects.create(
+            reference=reference,
+            type=OperationType.DEPOSIT,
+            amount=amount,
+            currency=self.ngn,
+        )
+
+        return Hold.objects.create(
+            wallet=self.wallet,
+            transaction=payment,
+            amount=amount,
+            status=status,
+        )
+
+    def test_active_hold_reduces_available_balance(self):
+        self.create_hold(status=Hold.Status.ACTIVE)
+
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            7000,
+        )
+
+    def test_captured_hold_does_not_reduce_available_balance(self):
+        self.create_hold(status=Hold.Status.CAPTURED)
+
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            10000,
+        )
+
+    def test_released_hold_does_not_reduce_available_balance(self):
+        self.create_hold(status=Hold.Status.RELEASED)
+
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            10000,
+        )
+
+    def test_no_holds_means_available_balance_equals_ledger_balance(self):
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            10000,
+        )
+        
+class WalletTransferLimitConfigurationTests(TestCase):
+
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="limit-test-user",
+            password="test-password",
+        )
+
+        self.currency = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        self.wallet = create_wallet_service(
+            user=self.user,
+            currency=self.currency,
+        )
+
+    def configure_limits(
+        self,
+        max_transaction_amount=50000,
+        daily_amount_limit=200000,
+        daily_transaction_limit=10,
+    ):
+        return configure_wallet_transfer_limits(
+            wallet=self.wallet,
+            max_transaction_amount=max_transaction_amount,
+            daily_amount_limit=daily_amount_limit,
+            daily_transaction_limit=daily_transaction_limit,
+        )
+
+    def test_transfer_limits_are_created(self):
+        limits = self.configure_limits()
+
+        self.assertEqual(limits.wallet, self.wallet)
+        self.assertEqual(limits.max_transaction_amount, 50000)
+        self.assertEqual(limits.daily_amount_limit, 200000)
+        self.assertEqual(limits.daily_transaction_limit, 10)
+
+        self.assertEqual(WalletTransferLimit.objects.count(), 1)
+
+    def test_existing_transfer_limits_are_updated(self):
+        self.configure_limits()
+
+        updated_limits = self.configure_limits(
+            max_transaction_amount=75000,
+            daily_amount_limit=300000,
+            daily_transaction_limit=15,
+        )
+
+        self.assertEqual(updated_limits.max_transaction_amount, 75000)
+        self.assertEqual(updated_limits.daily_amount_limit, 300000)
+        self.assertEqual(updated_limits.daily_transaction_limit, 15)
+
+        self.assertEqual(WalletTransferLimit.objects.count(), 1)
+
+    def test_zero_and_negative_limits_are_rejected(self):
+        invalid_values = [
+            ("max_transaction_amount", 0),
+            ("max_transaction_amount", -100),
+            ("daily_amount_limit", 0),
+            ("daily_amount_limit", -100),
+            ("daily_transaction_limit", 0),
+            ("daily_transaction_limit", -1),
+        ]
+
+        for field, value in invalid_values:
+            with self.subTest(field=field, value=value):
+                values = {
+                    "max_transaction_amount": 50000,
+                    "daily_amount_limit": 200000,
+                    "daily_transaction_limit": 10,
+                }
+
+                values[field] = value
+
+                with self.assertRaises(
+                    WalletTransferLimitConfigurationError
+                ):
+                    self.configure_limits(**values)
+
+        self.assertEqual(WalletTransferLimit.objects.count(), 0)
+
+    def test_non_integer_limits_are_rejected(self):
+        invalid_values = [
+            ("max_transaction_amount", 500.5),
+            ("daily_amount_limit", "200000"),
+            ("daily_transaction_limit", True),
+        ]
+
+        for field, value in invalid_values:
+            with self.subTest(field=field, value=value):
+                values = {
+                    "max_transaction_amount": 50000,
+                    "daily_amount_limit": 200000,
+                    "daily_transaction_limit": 10,
+                }
+
+                values[field] = value
+
+                with self.assertRaises(
+                    WalletTransferLimitConfigurationError
+                ):
+                    self.configure_limits(**values)
+
+        self.assertEqual(WalletTransferLimit.objects.count(), 0)
+
+    def test_daily_amount_limit_cannot_be_lower_than_transaction_limit(self):
+        with self.assertRaises(
+            WalletTransferLimitConfigurationError
+        ):
+            self.configure_limits(
+                max_transaction_amount=100000,
+                daily_amount_limit=50000,
+            )
+
+        self.assertEqual(WalletTransferLimit.objects.count(), 0)
+
+    def test_closed_wallet_cannot_be_configured(self):
+        self.wallet.status = Wallet.Status.CLOSED
+        self.wallet.save(update_fields=["status"])
+
+        with self.assertRaises(
+            WalletTransferLimitConfigurationError
+        ):
+            self.configure_limits()
+
+        self.assertEqual(WalletTransferLimit.objects.count(), 0)
+
+
+========== apps\wallets\views.py ==========
+from django.shortcuts import render
+
+# Create your views here.

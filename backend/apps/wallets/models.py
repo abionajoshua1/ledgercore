@@ -91,7 +91,7 @@ class Hold(models.Model):
     )
 
     class Meta:
-        constraints = [
+        constraints = [  # noqa: RUF012
             models.CheckConstraint(
                 condition=Q(amount__gt=0),
                 name="hold_amount_greater_than_zero",
@@ -122,7 +122,7 @@ class WalletTransferLimit(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        constraints = [
+        constraints = [  # noqa: RUF012
             models.CheckConstraint(
                 condition=Q(max_transaction_amount__gt=0),
                 name="transfer_max_amount_positive",

@@ -1,0 +1,1157 @@
+LEDGERCORE PAYMENTS AUDIT
+
+
+========== apps\payments\test_payout_services.py ==========
+from unittest.mock import patch
+
+from django.test import TransactionTestCase
+
+from apps.accounting.models import (
+    AccountType,
+    Currency,
+    EntryDirection,
+    JournalEntry,
+    LedgerAccount,
+    OperationType,
+)
+from apps.accounting.services import create_journal_entry
+from apps.payments.models import (
+    ProviderAttempt,
+    ProviderAttemptStatus,
+    Transaction,
+    TransactionStatus,
+)
+from apps.payments.payout_services import process_payout
+from apps.payments.services import create_transaction
+from apps.payments.withdrawal_services import (
+    initiate_withdrawal,
+)
+from apps.users.models import User
+from apps.wallets.models import Hold
+from apps.wallets.services import (
+    create_wallet,
+    get_wallet_available_balance,
+    get_wallet_balance,
+)
+
+
+class PayoutOrchestrationTests(TransactionTestCase):
+
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="payout_test_user",
+            password="test-password",
+        )
+
+        self.ngn = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        self.wallet = create_wallet(
+            user=self.user,
+            currency=self.ngn,
+        )
+
+        self.settlement_account = LedgerAccount.objects.create(
+            account_code="SETTLEMENT-PAYOUT-NGN",
+            account_name="NGN Payout Settlement Account",
+            account_type=AccountType.ASSET,
+            currency=self.ngn,
+            is_system=True,
+            is_active=True,
+        )
+
+        # Fund the wallet through a balanced journal entry.
+        funding_transaction = create_transaction(
+            type=OperationType.DEPOSIT,
+            status=TransactionStatus.COMPLETED,
+            amount=100000,
+            currency=self.ngn,
+            destination_wallet=self.wallet,
+        )
+
+        create_journal_entry(
+            reference=funding_transaction.reference,
+            operation_type=OperationType.DEPOSIT,
+            currency=self.ngn,
+            description="Payout orchestration test funding",
+            transaction_record=funding_transaction,
+            lines=[
+                {
+                    "account": self.settlement_account,
+                    "direction": EntryDirection.DEBIT,
+                    "amount": 100000,
+                },
+                {
+                    "account": self.wallet.ledger_account,
+                    "direction": EntryDirection.CREDIT,
+                    "amount": 100000,
+                },
+            ],
+        )
+
+    def create_pending_withdrawal(self):
+        response_body, replayed = initiate_withdrawal(
+            user=self.user,
+            wallet_id=self.wallet.id,
+            amount=30000,
+            currency="NGN",
+            idempotency_key="payout-orchestration-001",
+            path="/v1/withdrawals",
+        )
+
+        self.assertFalse(replayed)
+
+        return Transaction.objects.get(id=response_body["id"])
+    
+    @patch("apps.payments.payout_services.initiate_payout")
+    def test_successful_payout_completes_withdrawal(self, mock_initiate_payout):
+        from apps.payments.payout_services import process_payout
+        from apps.payments.providers import ProviderResult, ProviderStatus
+
+        withdrawal = self.create_pending_withdrawal()
+
+        mock_initiate_payout.return_value = ProviderResult(
+            status=ProviderStatus.SUCCESS,
+            provider_reference=withdrawal.provider_reference,
+        )
+
+        process_payout(transaction_id=withdrawal.id)
+
+        withdrawal.refresh_from_db()
+        hold = Hold.objects.get(transaction=withdrawal)
+        attempt = ProviderAttempt.objects.get(transaction=withdrawal)
+
+        self.assertEqual(
+            withdrawal.status,
+            TransactionStatus.COMPLETED,
+        )
+        self.assertEqual(
+            attempt.status,
+            ProviderAttemptStatus.SUCCEEDED,
+        )
+        self.assertEqual(hold.status, Hold.Status.CAPTURED)
+
+        self.assertEqual(
+            JournalEntry.objects.filter(transaction=withdrawal).count(),
+            1,
+        )
+        self.assertEqual(
+            get_wallet_balance(wallet=self.wallet),
+            70000,
+        )
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            70000,
+        )
+
+        mock_initiate_payout.assert_called_once()
+        
+    @patch("apps.payments.payout_services.initiate_payout")
+    def test_rejected_payout_fails_withdrawal_and_releases_hold(
+        self,
+        mock_initiate_payout,
+    ):
+        from apps.payments.payout_services import process_payout
+        from apps.payments.providers import ProviderRejectedError
+
+        withdrawal = self.create_pending_withdrawal()
+
+        mock_initiate_payout.side_effect = ProviderRejectedError(
+            "Provider rejected the payout."
+        )
+
+        process_payout(transaction_id=withdrawal.id)
+
+        withdrawal.refresh_from_db()
+        hold = Hold.objects.get(transaction=withdrawal)
+        attempt = ProviderAttempt.objects.get(transaction=withdrawal)
+
+        self.assertEqual(withdrawal.status, TransactionStatus.FAILED)
+        self.assertEqual(attempt.status, ProviderAttemptStatus.FAILED)
+        self.assertEqual(hold.status, Hold.Status.RELEASED)
+
+        self.assertEqual(
+            JournalEntry.objects.filter(transaction=withdrawal).count(),
+            0,
+        )
+        self.assertEqual(get_wallet_balance(wallet=self.wallet), 100000)
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            100000,
+        )
+
+        mock_initiate_payout.assert_called_once()
+        
+    @patch("apps.payments.payout_services.initiate_payout")
+    def test_gateway_timeout_marks_payout_unknown(
+        self,
+        mock_initiate_payout,
+    ):
+        from apps.payments.payout_services import process_payout
+        from apps.payments.providers import ProviderGatewayTimeoutError
+
+        withdrawal = self.create_pending_withdrawal()
+
+        mock_initiate_payout.side_effect = ProviderGatewayTimeoutError(
+            "Provider gateway timed out."
+        )
+
+        process_payout(transaction_id=withdrawal.id)
+
+        withdrawal.refresh_from_db()
+        hold = Hold.objects.get(transaction=withdrawal)
+        attempt = ProviderAttempt.objects.get(transaction=withdrawal)
+
+        self.assertEqual(
+            withdrawal.status,
+            TransactionStatus.UNKNOWN,
+        )
+        self.assertEqual(
+            attempt.status,
+            ProviderAttemptStatus.UNKNOWN,
+        )
+        self.assertEqual(hold.status, Hold.Status.ACTIVE)
+
+        self.assertEqual(
+            JournalEntry.objects.filter(transaction=withdrawal).count(),
+            0,
+        )
+        self.assertEqual(get_wallet_balance(wallet=self.wallet), 100000)
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            70000,
+        )
+
+        mock_initiate_payout.assert_called_once()
+        
+    @patch("apps.payments.payout_services.initiate_payout")
+    def test_retryable_provider_error_retries_payout(
+        self,
+        mock_initiate_payout,
+    ):
+        from apps.payments.providers import (
+            ProviderResult,
+            ProviderRetryableError,
+            ProviderStatus,
+        )
+
+        mock_initiate_payout.side_effect = [
+            ProviderRetryableError("Provider temporarily unavailable."),
+            ProviderResult(
+                status=ProviderStatus.SUCCESS,
+                provider_reference="SIM-WD-test",
+            ),
+        ]
+
+        withdrawal = self.create_pending_withdrawal()
+
+        result = process_payout(transaction_id=withdrawal.id)
+
+        withdrawal.refresh_from_db()
+
+        attempts = ProviderAttempt.objects.filter(
+            transaction=withdrawal,
+        ).order_by("attempt_number")
+
+        completed_withdrawal, journal_entry = result
+
+        self.assertEqual(
+            completed_withdrawal.status,
+            TransactionStatus.COMPLETED,
+        )
+        self.assertIsNotNone(journal_entry)
+        self.assertEqual(withdrawal.status, TransactionStatus.COMPLETED)
+        self.assertEqual(attempts.count(), 2)
+
+        first_attempt, second_attempt = attempts
+
+        self.assertEqual(
+            first_attempt.status,
+            ProviderAttemptStatus.FAILED,
+        )
+        self.assertEqual(
+            second_attempt.status,
+            ProviderAttemptStatus.SUCCEEDED,
+        )
+
+        self.assertEqual(
+            mock_initiate_payout.call_count,
+            2,
+        )
+
+        self.assertEqual(
+            mock_initiate_payout.call_args_list[0].kwargs["provider_reference"],
+            mock_initiate_payout.call_args_list[1].kwargs["provider_reference"],
+        )
+        
+    @patch("apps.payments.payout_services.initiate_payout")
+    def test_retry_timeout_marks_payout_unknown(
+        self,
+        mock_initiate_payout,
+    ):
+        from apps.payments.payout_services import process_payout
+        from apps.payments.providers import (
+            ProviderRetryableError,
+            ProviderTimeoutError,
+        )
+
+        withdrawal = self.create_pending_withdrawal()
+
+        mock_initiate_payout.side_effect = [
+            ProviderRetryableError("Provider temporarily unavailable."),
+            ProviderTimeoutError("Retry request timed out."),
+        ]
+
+        process_payout(transaction_id=withdrawal.id)
+
+        withdrawal.refresh_from_db()
+        hold = Hold.objects.get(transaction=withdrawal)
+
+        attempts = ProviderAttempt.objects.filter(
+            transaction=withdrawal,
+        ).order_by("attempt_number")
+
+        self.assertEqual(
+            withdrawal.status,
+            TransactionStatus.UNKNOWN,
+        )
+        self.assertEqual(
+            attempts.count(),
+            2,
+        )
+        self.assertEqual(
+            attempts[0].status,
+            ProviderAttemptStatus.FAILED,
+        )
+        self.assertEqual(
+            attempts[1].status,
+            ProviderAttemptStatus.UNKNOWN,
+        )
+        self.assertEqual(hold.status, Hold.Status.ACTIVE)
+
+        self.assertEqual(
+            JournalEntry.objects.filter(transaction=withdrawal).count(),
+            0,
+        )
+        self.assertEqual(get_wallet_balance(wallet=self.wallet), 100000)
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            70000,
+        )
+
+        self.assertEqual(mock_initiate_payout.call_count, 2)
+        
+    @patch("apps.payments.payout_services.initiate_payout")
+    def test_second_retryable_error_marks_payout_unknown(
+        self,
+        mock_initiate_payout,
+    ):
+        from apps.payments.payout_services import process_payout
+        from apps.payments.providers import ProviderRetryableError
+
+        withdrawal = self.create_pending_withdrawal()
+
+        mock_initiate_payout.side_effect = [
+            ProviderRetryableError("First request returned 503."),
+            ProviderRetryableError("Retry request also returned 503."),
+        ]
+
+        process_payout(transaction_id=withdrawal.id)
+
+        withdrawal.refresh_from_db()
+        hold = Hold.objects.get(transaction=withdrawal)
+
+        attempts = ProviderAttempt.objects.filter(
+            transaction=withdrawal,
+        ).order_by("attempt_number")
+
+        self.assertEqual(withdrawal.status, TransactionStatus.UNKNOWN)
+        self.assertEqual(attempts.count(), 2)
+
+        self.assertEqual(
+            attempts[0].status,
+            ProviderAttemptStatus.FAILED,
+        )
+        self.assertEqual(
+            attempts[1].status,
+            ProviderAttemptStatus.UNKNOWN,
+        )
+
+        self.assertEqual(hold.status, Hold.Status.ACTIVE)
+        self.assertEqual(
+            JournalEntry.objects.filter(transaction=withdrawal).count(),
+            0,
+        )
+        self.assertEqual(get_wallet_balance(wallet=self.wallet), 100000)
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            70000,
+        )
+
+        self.assertEqual(mock_initiate_payout.call_count, 2)
+        
+    @patch("apps.payments.payout_services.initiate_payout")
+    def test_provider_failed_response_fails_withdrawal(
+        self,
+        mock_initiate_payout,
+    ):
+        from apps.payments.payout_services import process_payout
+        from apps.payments.providers import ProviderResult, ProviderStatus
+
+        withdrawal = self.create_pending_withdrawal()
+
+        mock_initiate_payout.return_value = ProviderResult(
+            status=ProviderStatus.FAILED,
+            provider_reference=withdrawal.provider_reference,
+        )
+
+        result = process_payout(transaction_id=withdrawal.id)
+
+        withdrawal.refresh_from_db()
+        hold = Hold.objects.get(transaction=withdrawal)
+        attempt = ProviderAttempt.objects.get(transaction=withdrawal)
+
+        self.assertEqual(result.status, TransactionStatus.FAILED)
+        self.assertEqual(withdrawal.status, TransactionStatus.FAILED)
+        self.assertEqual(attempt.status, ProviderAttemptStatus.FAILED)
+        self.assertEqual(hold.status, Hold.Status.RELEASED)
+
+        self.assertEqual(
+            JournalEntry.objects.filter(transaction=withdrawal).count(),
+            0,
+        )
+        self.assertEqual(get_wallet_balance(wallet=self.wallet), 100000)
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            100000,
+        )
+
+        mock_initiate_payout.assert_called_once()
+        
+    @patch("apps.payments.payout_services.initiate_payout")
+    def test_retry_provider_failed_response_fails_withdrawal(
+        self,
+        mock_initiate_payout,
+    ):
+        from apps.payments.payout_services import process_payout
+        from apps.payments.providers import (
+            ProviderResult,
+            ProviderRetryableError,
+            ProviderStatus,
+        )
+
+        withdrawal = self.create_pending_withdrawal()
+
+        mock_initiate_payout.side_effect = [
+            ProviderRetryableError("First request returned 503."),
+            ProviderResult(
+                status=ProviderStatus.FAILED,
+                provider_reference=withdrawal.provider_reference,
+            ),
+        ]
+
+        result = process_payout(transaction_id=withdrawal.id)
+
+        withdrawal.refresh_from_db()
+        hold = Hold.objects.get(transaction=withdrawal)
+
+        attempts = ProviderAttempt.objects.filter(
+            transaction=withdrawal,
+        ).order_by("attempt_number")
+
+        self.assertEqual(result.status, TransactionStatus.FAILED)
+        self.assertEqual(withdrawal.status, TransactionStatus.FAILED)
+
+        self.assertEqual(attempts.count(), 2)
+        self.assertEqual(
+            attempts[0].status,
+            ProviderAttemptStatus.FAILED,
+        )
+        self.assertEqual(
+            attempts[1].status,
+            ProviderAttemptStatus.FAILED,
+        )
+
+        self.assertEqual(hold.status, Hold.Status.RELEASED)
+
+        self.assertEqual(
+            JournalEntry.objects.filter(transaction=withdrawal).count(),
+            0,
+        )
+        self.assertEqual(get_wallet_balance(wallet=self.wallet), 100000)
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            100000,
+        )
+
+        self.assertEqual(mock_initiate_payout.call_count, 2)
+
+
+========== apps\payments\test_provider_attempt_services.py ==========
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+from django.db import close_old_connections
+from django.test import TestCase, TransactionTestCase
+
+from apps.accounting.models import Currency, OperationType
+from apps.payments.models import (
+    ProviderAttempt,
+    ProviderAttemptStatus,
+    Transaction,
+    TransactionStatus,
+)
+from apps.payments.provider_attempt_services import (
+    InvalidProviderAttemptError,
+    complete_provider_attempt,
+    create_provider_attempt,
+    resolve_provider_attempt,
+)
+from apps.payments.services import create_transaction
+
+
+class ProviderAttemptServiceTests(TestCase):
+    def setUp(self):
+        self.currency = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        self.withdrawal = create_transaction(
+            type=OperationType.WITHDRAWAL,
+            amount=5000,
+            currency=self.currency,
+            status=TransactionStatus.PENDING,
+        )
+        
+    def test_creates_first_provider_attempt(self):
+        attempt = create_provider_attempt(
+            transaction_id=self.withdrawal.id,
+        )
+
+        self.assertEqual(attempt.transaction, self.withdrawal)
+        self.assertEqual(attempt.attempt_number, 1)
+        self.assertEqual(attempt.status, ProviderAttemptStatus.STARTED)
+
+        self.assertEqual(
+            ProviderAttempt.objects.filter(
+                transaction=self.withdrawal,
+            ).count(),
+            1,
+        )
+        
+    def test_assigns_sequential_attempt_numbers(self):
+        first_attempt = create_provider_attempt(
+            transaction_id=self.withdrawal.id,
+        )
+
+        second_attempt = create_provider_attempt(
+            transaction_id=self.withdrawal.id,
+        )
+
+        self.assertEqual(first_attempt.attempt_number, 1)
+        self.assertEqual(second_attempt.attempt_number, 2)
+
+        self.assertEqual(
+            ProviderAttempt.objects.filter(
+                transaction=self.withdrawal,
+            ).count(),
+            2,
+        )
+        
+    def test_rejects_deposit_transaction(self):
+        deposit = create_transaction(
+            type=OperationType.DEPOSIT,
+            amount=5000,
+            currency=self.currency,
+            status=TransactionStatus.PENDING,
+        )
+
+        with self.assertRaises(InvalidProviderAttemptError):
+            create_provider_attempt(
+                transaction_id=deposit.id,
+            )
+
+        self.assertEqual(
+            ProviderAttempt.objects.filter(
+                transaction=deposit,
+            ).count(),
+            0,
+        )
+        
+    def test_rejects_completed_withdrawal(self):
+        self.withdrawal.status = TransactionStatus.COMPLETED
+        self.withdrawal.save(update_fields=["status"])
+
+        with self.assertRaises(InvalidProviderAttemptError):
+            create_provider_attempt(
+                transaction_id=self.withdrawal.id,
+            )
+
+        self.assertEqual(
+            ProviderAttempt.objects.filter(
+                transaction=self.withdrawal,
+            ).count(),
+            0,
+        )
+        
+    def test_rejects_failed_withdrawal(self):
+        self.withdrawal.status = TransactionStatus.FAILED
+        self.withdrawal.save(update_fields=["status"])
+
+        with self.assertRaises(InvalidProviderAttemptError):
+            create_provider_attempt(
+                transaction_id=self.withdrawal.id,
+            )
+
+        self.assertEqual(
+            ProviderAttempt.objects.filter(
+                transaction=self.withdrawal,
+            ).count(),
+            0,
+        )
+        
+    def test_raises_when_transaction_does_not_exist(self):
+        with self.assertRaises(Transaction.DoesNotExist):
+            create_provider_attempt(
+                transaction_id="00000000-0000-0000-0000-000000000000",
+            )
+            
+class ProviderAttemptConcurrencyTests(TransactionTestCase):
+    def setUp(self):
+        self.currency = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        self.withdrawal = create_transaction(
+            type=OperationType.WITHDRAWAL,
+            amount=5000,
+            currency=self.currency,
+            status=TransactionStatus.PENDING,
+        )
+
+    def test_concurrent_workers_receive_unique_attempt_numbers(self):
+        barrier = Barrier(2)
+
+        def create_attempt():
+            close_old_connections()
+
+            try:
+                barrier.wait()
+
+                attempt = create_provider_attempt(
+                    transaction_id=self.withdrawal.id,
+                )
+
+                return attempt.attempt_number
+
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [
+                executor.submit(create_attempt),
+                executor.submit(create_attempt),
+            ]
+
+            attempt_numbers = [
+                future.result() for future in futures
+            ]
+
+        self.assertCountEqual(attempt_numbers, [1, 2])
+
+        self.assertEqual(
+            ProviderAttempt.objects.filter(
+                transaction=self.withdrawal,
+            ).count(),
+            2,
+        )
+        
+class ProviderAttemptReconciliationTests(TestCase):
+    def setUp(self):
+        self.currency = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        self.withdrawal = create_transaction(
+            type=OperationType.WITHDRAWAL,
+            amount=5000,
+            currency=self.currency,
+            status=TransactionStatus.PROCESSING,
+        )
+
+        self.attempt = create_provider_attempt(
+            transaction_id=self.withdrawal.id,
+        )
+
+        complete_provider_attempt(
+            attempt_id=self.attempt.id,
+            status=ProviderAttemptStatus.UNKNOWN,
+            http_status_code=504,
+            error_message="Provider gateway timed out.",
+        )
+
+        self.withdrawal.status = TransactionStatus.UNKNOWN
+        self.withdrawal.save(update_fields=["status"])
+
+    def test_resolves_unknown_attempt_as_succeeded(self):
+        resolved = resolve_provider_attempt(
+            attempt_id=self.attempt.id,
+            status=ProviderAttemptStatus.SUCCEEDED,
+            http_status_code=200,
+        )
+
+        self.assertEqual(
+            resolved.status,
+            ProviderAttemptStatus.SUCCEEDED,
+        )
+        self.assertEqual(resolved.http_status_code, 200)
+        self.assertIsNotNone(resolved.completed_at)
+
+        self.assertEqual(
+            ProviderAttempt.objects.filter(
+                transaction=self.withdrawal,
+            ).count(),
+            1,
+        )
+
+    def test_resolves_unknown_attempt_as_failed(self):
+        resolved = resolve_provider_attempt(
+            attempt_id=self.attempt.id,
+            status=ProviderAttemptStatus.FAILED,
+            http_status_code=200,
+        )
+
+        self.assertEqual(
+            resolved.status,
+            ProviderAttemptStatus.FAILED,
+        )
+
+        self.assertEqual(
+            ProviderAttempt.objects.filter(
+                transaction=self.withdrawal,
+            ).count(),
+            1,
+        )
+
+    def test_rejects_started_attempt(self):
+        processing_withdrawal = create_transaction(
+            type=OperationType.WITHDRAWAL,
+            amount=3000,
+            currency=self.currency,
+            status=TransactionStatus.PROCESSING,
+        )
+
+        started_attempt = create_provider_attempt(
+            transaction_id=processing_withdrawal.id,
+        )
+
+        with self.assertRaises(InvalidProviderAttemptError):
+            resolve_provider_attempt(
+                attempt_id=started_attempt.id,
+                status=ProviderAttemptStatus.SUCCEEDED,
+            )
+
+    def test_rejects_invalid_resolution_status(self):
+        with self.assertRaises(InvalidProviderAttemptError):
+            resolve_provider_attempt(
+                attempt_id=self.attempt.id,
+                status=ProviderAttemptStatus.STARTED,
+            )
+
+    def test_rejects_resolving_attempt_twice(self):
+        resolve_provider_attempt(
+            attempt_id=self.attempt.id,
+            status=ProviderAttemptStatus.SUCCEEDED,
+        )
+
+        with self.assertRaises(InvalidProviderAttemptError):
+            resolve_provider_attempt(
+                attempt_id=self.attempt.id,
+                status=ProviderAttemptStatus.FAILED,
+            )
+
+
+========== apps\payments\test_providers.py ==========
+
+import json
+
+import httpx
+from django.test import SimpleTestCase, override_settings
+
+from apps.payments.providers import (
+    InvalidProviderResponseError,
+    ProviderGatewayTimeoutError,
+    ProviderOutcomeUnknownError,
+    ProviderPayoutNotFoundError,
+    ProviderRejectedError,
+    ProviderRetryableError,
+    ProviderStatus,
+    ProviderTimeoutError,
+    ProviderUnavailableError,
+    get_payout_status,
+    initiate_payout,
+)
+
+
+@override_settings(PROVIDER_API_BASE_URL="http://provider.test")
+class ProviderClientTests(SimpleTestCase):
+
+    def setUp(self):
+        self.provider_reference = "SIM-WD-test123"
+
+    def test_initiate_payout_returns_success(self):
+        def mock_provider(request):
+            self.assertEqual(request.method, "POST")
+            self.assertEqual(request.url.path, "/payouts")
+
+            payload = json.loads(request.content)
+
+            self.assertEqual(
+                payload,
+                {
+                    "provider_reference": self.provider_reference,
+                    "amount": 5000,
+                    "currency": "NGN",
+                },
+            )
+
+            return httpx.Response(
+                200,
+                json={
+                    "provider_reference": self.provider_reference,
+                    "amount": 5000,
+                    "currency": "NGN",
+                    "status": "SUCCESS",
+                },
+            )
+
+        transport = httpx.MockTransport(mock_provider)
+
+        result = initiate_payout(
+            provider_reference=self.provider_reference,
+            amount=5000,
+            currency="NGN",
+            transport=transport,
+        )
+
+        self.assertEqual(result.status, ProviderStatus.SUCCESS)
+        self.assertEqual(
+            result.provider_reference,
+            self.provider_reference,
+        )
+
+    def test_get_payout_status_returns_success(self):
+        def mock_provider(request):
+            self.assertEqual(request.method, "GET")
+            self.assertEqual(
+                request.url.path,
+                f"/payouts/{self.provider_reference}",
+            )
+
+            return httpx.Response(
+                200,
+                json={
+                    "provider_reference": self.provider_reference,
+                    "amount": 5000,
+                    "currency": "NGN",
+                    "status": "SUCCESS",
+                },
+            )
+
+        transport = httpx.MockTransport(mock_provider)
+
+        result = get_payout_status(
+            provider_reference=self.provider_reference,
+            transport=transport,
+        )
+
+        self.assertEqual(result.status, ProviderStatus.SUCCESS)
+        self.assertEqual(
+            result.provider_reference,
+            self.provider_reference,
+        )
+        
+    
+    def test_initiate_payout_handles_server_error(self):
+        def mock_provider(request):
+            return httpx.Response(503, json={"detail": "Provider unavailable"})
+
+        with self.assertRaises(ProviderRetryableError):
+            initiate_payout(
+                provider_reference=self.provider_reference,
+                amount=5000,
+                currency="NGN",
+                transport=httpx.MockTransport(mock_provider),
+            )
+
+    def test_initiate_payout_handles_gateway_timeout(self):
+        def mock_provider(request):
+            return httpx.Response(
+                504,
+                json={"detail": "Gateway timeout"},
+            )
+
+        with self.assertRaises(ProviderGatewayTimeoutError):
+            initiate_payout(
+                provider_reference=self.provider_reference,
+                amount=5000,
+                currency="NGN",
+                transport=httpx.MockTransport(mock_provider),
+            )
+
+    def test_initiate_payout_handles_actual_timeout(self):
+        def mock_provider(request):
+            raise httpx.ReadTimeout(
+                "Provider did not respond.",
+                request=request,
+            )
+
+        with self.assertRaises(ProviderTimeoutError):
+            initiate_payout(
+                provider_reference=self.provider_reference,
+                amount=5000,
+                currency="NGN",
+                transport=httpx.MockTransport(mock_provider),
+            )
+
+    def test_get_payout_status_handles_not_found(self):
+        def mock_provider(request):
+            return httpx.Response(404, json={"detail": "Payout not found"})
+
+        with self.assertRaises(ProviderPayoutNotFoundError):
+            get_payout_status(
+                provider_reference=self.provider_reference,
+                transport=httpx.MockTransport(mock_provider),
+            )
+
+    def test_provider_rejects_conflicting_payout(self):
+        def mock_provider(request):
+            return httpx.Response(409, json={"detail": "Reference conflict"})
+
+        with self.assertRaises(ProviderRejectedError):
+            initiate_payout(
+                provider_reference=self.provider_reference,
+                amount=5000,
+                currency="NGN",
+                transport=httpx.MockTransport(mock_provider),
+            )
+
+    def test_provider_returns_invalid_status(self):
+        def mock_provider(request):
+            return httpx.Response(
+                200,
+                json={
+                    "provider_reference": self.provider_reference,
+                    "status": "PROCESSING",
+                },
+            )
+
+        with self.assertRaises(InvalidProviderResponseError):
+            initiate_payout(
+                provider_reference=self.provider_reference,
+                amount=5000,
+                currency="NGN",
+                transport=httpx.MockTransport(mock_provider),
+            )
+    
+    def test_initiate_payout_handles_connection_error(self):
+        transport = httpx.MockTransport(
+            lambda request: (_ for _ in ()).throw(
+                httpx.ConnectError("Connection refused")
+            )
+        )
+
+        with self.assertRaises(ProviderUnavailableError):
+            initiate_payout(
+                provider_reference=self.provider_reference,
+                amount=5000,
+                currency="NGN",
+                transport=transport,
+            )
+
+
+    def test_initiate_payout_handles_read_error(self):
+        transport = httpx.MockTransport(
+            lambda request: (_ for _ in ()).throw(
+                httpx.ReadError("Connection interrupted")
+            )
+        )
+
+        with self.assertRaises(ProviderOutcomeUnknownError):
+            initiate_payout(
+                provider_reference=self.provider_reference,
+                amount=5000,
+                currency="NGN",
+                transport=transport,
+            )
+
+
+========== apps\payments\test_transaction_services.py ==========
+
+from django.test import TestCase, TransactionTestCase
+
+from apps.accounting.models import Currency, OperationType
+from apps.payments.models import Transaction, TransactionStatus
+from apps.payments.services import create_transaction
+from apps.payments.transaction_services import (
+    ConcurrentTransactionTransition,
+    InvalidTransactionTransition,
+    transition_transaction,
+)
+
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+from django.db import close_old_connections
+
+
+class TransactionStatusTransitionTests(TestCase):
+    def setUp(self):
+        self.currency = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        self.transaction = create_transaction(
+            type=OperationType.DEPOSIT,
+            amount=5000,
+            currency=self.currency,
+            status=TransactionStatus.PENDING,
+        )
+
+    def test_pending_can_transition_to_processing(self):
+        result = transition_transaction(
+            self.transaction.id,
+            TransactionStatus.PENDING,
+            TransactionStatus.PROCESSING,
+        )
+
+        self.assertEqual(result.status, TransactionStatus.PROCESSING)
+
+    def test_processing_can_transition_to_unknown(self):
+        self.transaction.status = TransactionStatus.PROCESSING
+        self.transaction.save(update_fields=["status"])
+
+        result = transition_transaction(
+            self.transaction.id,
+            TransactionStatus.PROCESSING,
+            TransactionStatus.UNKNOWN,
+        )
+
+        self.assertEqual(result.status, TransactionStatus.UNKNOWN)
+
+    def test_unknown_can_transition_to_completed(self):
+        self.transaction.status = TransactionStatus.UNKNOWN
+        self.transaction.save(update_fields=["status"])
+
+        result = transition_transaction(
+            self.transaction.id,
+            TransactionStatus.UNKNOWN,
+            TransactionStatus.COMPLETED,
+        )
+
+        self.assertEqual(result.status, TransactionStatus.COMPLETED)
+
+    def test_rejects_invalid_transition(self):
+        with self.assertRaises(InvalidTransactionTransition):
+            transition_transaction(
+                self.transaction.id,
+                TransactionStatus.PENDING,
+                TransactionStatus.REVERSED,
+            )
+
+        self.transaction.refresh_from_db()
+        self.assertEqual(
+            self.transaction.status,
+            TransactionStatus.PENDING,
+        )
+
+    def test_rejects_transition_when_expected_status_is_stale(self):
+        with self.assertRaises(ConcurrentTransactionTransition):
+            transition_transaction(
+                self.transaction.id,
+                TransactionStatus.PROCESSING,
+                TransactionStatus.COMPLETED,
+            )
+
+        self.transaction.refresh_from_db()
+        self.assertEqual(
+            self.transaction.status,
+            TransactionStatus.PENDING,
+        )
+
+    def test_raises_when_transaction_does_not_exist(self):
+        with self.assertRaises(Transaction.DoesNotExist):
+            transition_transaction(
+                "00000000-0000-0000-0000-000000000000",
+                TransactionStatus.PENDING,
+                TransactionStatus.PROCESSING,
+            )
+
+
+class ConcurrentTransactionTransitionTests(TransactionTestCase):
+    def setUp(self):
+        self.currency = Currency.objects.create(
+            currency_code="NGN",
+            currency_name="Nigerian Naira",
+            minor_unit_exponent=2,
+        )
+
+        self.transaction = create_transaction(
+            type=OperationType.DEPOSIT,
+            amount=5000,
+            currency=self.currency,
+            status=TransactionStatus.PENDING,
+        )
+
+    def test_only_one_worker_can_transition_the_same_transaction(self):
+        barrier = Barrier(2)
+
+        def attempt_transition():
+            close_old_connections()
+
+            try:
+                barrier.wait()
+
+                transition_transaction(
+                    self.transaction.id,
+                    TransactionStatus.PENDING,
+                    TransactionStatus.PROCESSING,
+                )
+
+                return "success"
+
+            except ConcurrentTransactionTransition:
+                return "stale"
+
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [
+                executor.submit(attempt_transition),
+                executor.submit(attempt_transition),
+            ]
+
+            results = [future.result() for future in futures]
+
+        self.assertCountEqual(results, ["success", "stale"])
+
+        self.transaction.refresh_from_db()
+        self.assertEqual(
+            self.transaction.status,
+            TransactionStatus.PROCESSING,
+        )
+
+
+========== apps\payments\test_withdrawal_services.py ==========

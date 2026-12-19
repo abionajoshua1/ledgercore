@@ -7,14 +7,11 @@ from django.db import IntegrityError, transaction
 from apps.accounting.models import (
     AccountType,
     EntryDirection,
+    JournalEntry,
     LedgerAccount,
     OperationType,
 )
 from apps.accounting.services import create_journal_entry
-from apps.payments.models import Transaction, TransactionStatus
-from apps.payments.transaction_services import (
-    transition_transaction,
-)
 from apps.audit.services import create_audit_event
 from apps.idempotency.models import IdempotencyKey
 from apps.idempotency.services import (
@@ -22,8 +19,11 @@ from apps.idempotency.services import (
     generate_request_hash,
 )
 from apps.outbox.services import create_outbox_event
-from apps.payments.models import Transaction
+from apps.payments.models import Transaction, TransactionStatus
 from apps.payments.services import create_transaction
+from apps.payments.transaction_services import (
+    transition_transaction,
+)
 from apps.wallets.models import Wallet
 
 
@@ -335,6 +335,87 @@ def confirm_deposit(*, transaction_id):
     )
 
     return deposit, journal_entry
+
+
+@transaction.atomic
+def confirm_late_deposit(*, transaction_id):
+    deposit = (
+        Transaction.objects
+        .select_for_update(of=("self",))
+        .select_related(
+            "currency",
+            "destination_wallet",
+            "destination_wallet__ledger_account",
+        )
+        .filter(pk=transaction_id)
+        .first()
+    )
+
+    if deposit is None:
+        raise Transaction.DoesNotExist(
+            "Deposit transaction not found."
+        )
+
+    if deposit.type != OperationType.DEPOSIT:
+        raise InvalidDepositError(
+            "Transaction is not a deposit."
+        )
+
+    if deposit.status != TransactionStatus.EXPIRED:
+        raise DepositNotPendingError(
+            "Deposit is not expired."
+        )
+
+    if JournalEntry.objects.filter(
+        transaction=deposit,
+    ).exists():
+        raise DepositError(
+            "A journal entry already exists for this deposit."
+        )
+
+    settlement_account = get_settlement_account(
+        currency=deposit.currency,
+    )
+
+    journal_entry = create_journal_entry(
+        reference=deposit.reference,
+        operation_type=OperationType.DEPOSIT,
+        currency=deposit.currency,
+        description=f"Late deposit confirmation {deposit.reference}",
+        transaction_record=deposit,
+        lines=[
+            {
+                "account": settlement_account,
+                "direction": EntryDirection.DEBIT,
+                "amount": deposit.amount,
+            },
+            {
+                "account": deposit.destination_wallet.ledger_account,
+                "direction": EntryDirection.CREDIT,
+                "amount": deposit.amount,
+            },
+        ],
+    )
+
+    deposit.status = TransactionStatus.COMPLETED
+    deposit.save(update_fields=["status"])
+
+    create_audit_event(
+        actor=None,
+        action="late_deposit_confirmed",
+        detail={
+            "resource_type": "transaction",
+            "resource_id": str(deposit.id),
+            "resource_reference": deposit.reference,
+            "provider_reference": deposit.provider_reference,
+            "outcome": "completed",
+            "amount": deposit.amount,
+            "currency": deposit.currency.currency_code,
+        },
+    )
+
+    return deposit, journal_entry
+
 
 @transaction.atomic
 def fail_deposit(*, transaction_id):
