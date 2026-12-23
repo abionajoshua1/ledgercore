@@ -13,6 +13,20 @@ class OutboxEvent(models.Model):
 
     # Processing tracking
     attempts = models.PositiveIntegerField(default=0)
+    first_failed_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    last_failed_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    next_attempt_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
     processing_started_at = models.DateTimeField(null=True, blank=True)
     processing_token = models.UUIDField(null=True, blank=True, editable=False)
     processed_at = models.DateTimeField(null=True, blank=True)

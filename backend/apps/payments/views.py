@@ -5,17 +5,17 @@ import json
 import logging
 
 from django.conf import settings
+from django.db import IntegrityError, transaction
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
 from apps.payments.models import WebhookEvent
+from apps.payments.tasks import process_webhook_event_task
 from apps.payments.webhook_security import (
     is_timestamp_valid,
     verify_webhook_signature,
 )
-
-from django.db import IntegrityError, transaction
 
 logger = logging.getLogger(__name__)
 
@@ -96,10 +96,14 @@ def provider_webhook(request):
 
     try:
         with transaction.atomic():
-            WebhookEvent.objects.create(
+            event = WebhookEvent.objects.create(
                 provider_event_id=event_id,
                 provider_reference=provider_reference,
                 raw_payload=payload,
+            )
+
+            transaction.on_commit(
+                lambda: process_webhook_event_task.delay(str(event.id))
             )
 
     except IntegrityError:
@@ -112,7 +116,7 @@ def provider_webhook(request):
             )
 
         raise
-    
+        
     return JsonResponse(
     {"message": "Webhook event received."},
     status=200,

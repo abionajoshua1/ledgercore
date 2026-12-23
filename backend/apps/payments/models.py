@@ -137,6 +137,10 @@ class WebhookEvent(models.Model):
         null=True,
         blank=True,
     )
+    processing_attempts = models.PositiveIntegerField(default=0)
+    first_failed_at = models.DateTimeField(null=True, blank=True)
+    last_failed_at = models.DateTimeField(null=True, blank=True)
+    last_error = models.TextField(blank=True, default="")
 
     def __str__(self):
         return self.provider_event_id
@@ -155,6 +159,22 @@ class WebhookEvent(models.Model):
             ),
         ]
 
+class WebhookDeadLetter(models.Model):
+    event = models.OneToOneField(
+        WebhookEvent,
+        on_delete=models.PROTECT,
+        related_name="dead_letter",
+    )
+    task_name = models.CharField(max_length=255)
+    error = models.TextField()
+    attempts = models.PositiveIntegerField()
+    first_failed_at = models.DateTimeField()
+    last_failed_at = models.DateTimeField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "webhook_dead_letter_jobs"
 
 class ProviderAttemptStatus(models.TextChoices):
     STARTED = "STARTED", "Started"
