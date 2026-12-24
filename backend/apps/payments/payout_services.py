@@ -10,9 +10,11 @@ from apps.payments.models import (
 from apps.payments.provider_attempt_services import (
     complete_provider_attempt,
     create_provider_attempt,
+    resolve_provider_attempt,
 )
 from apps.payments.providers import (
     InvalidProviderResponseError,
+    ProviderError,
     ProviderGatewayTimeoutError,
     ProviderOutcomeUnknownError,
     ProviderRejectedError,
@@ -20,6 +22,7 @@ from apps.payments.providers import (
     ProviderStatus,
     ProviderTimeoutError,
     ProviderUnavailableError,
+    get_payout_status,
     initiate_payout,
 )
 from apps.payments.transaction_services import (
@@ -74,9 +77,116 @@ def _mark_payout_unknown(*, withdrawal, attempt, error):
             expected_status=TransactionStatus.PROCESSING,
             new_status=TransactionStatus.UNKNOWN,
         )
+        
+def reconcile_payout(*, transaction_id):
+    withdrawal = Transaction.objects.get(pk=transaction_id)
+
+    if withdrawal.type != OperationType.WITHDRAWAL:
+        raise ValueError(
+            "Only withdrawal transactions can be reconciled."
+        )
+
+    if withdrawal.status not in (
+        TransactionStatus.PROCESSING,
+        TransactionStatus.UNKNOWN,
+    ):
+        raise ValueError(
+            f"Cannot reconcile withdrawal from status {withdrawal.status}."
+        )
+
+    attempt = (
+        withdrawal.provider_attempts
+        .order_by("-attempt_number")
+        .first()
+    )
+
+    if attempt is None:
+        raise ValueError(
+            "Cannot reconcile a withdrawal without a provider attempt."
+        )
+
+    if withdrawal.status == TransactionStatus.PROCESSING:
+        if attempt.status != ProviderAttemptStatus.STARTED:
+            raise ValueError(
+                "A processing withdrawal must have a STARTED attempt."
+            )
+
+    elif attempt.status != ProviderAttemptStatus.UNKNOWN:
+        raise ValueError(
+            "An unknown withdrawal must have an UNKNOWN attempt."
+        )
+
+    try:
+        provider_result = get_payout_status(
+            provider_reference=withdrawal.provider_reference,
+        )
+
+    except ProviderError as exc:
+        if withdrawal.status == TransactionStatus.PROCESSING:
+            _mark_payout_unknown(
+                withdrawal=withdrawal,
+                attempt=attempt,
+                error=exc,
+            )
+
+        raise
+
+    if provider_result.status == ProviderStatus.SUCCESS:
+        with transaction.atomic():
+            if attempt.status == ProviderAttemptStatus.STARTED:
+                complete_provider_attempt(
+                    attempt_id=attempt.id,
+                    status=ProviderAttemptStatus.SUCCEEDED,
+                )
+            else:
+                resolve_provider_attempt(
+                    attempt_id=attempt.id,
+                    status=ProviderAttemptStatus.SUCCEEDED,
+                )
+
+            return complete_withdrawal(
+                transaction_id=withdrawal.id,
+            )
+
+    if provider_result.status == ProviderStatus.FAILED:
+        with transaction.atomic():
+            if attempt.status == ProviderAttemptStatus.STARTED:
+                complete_provider_attempt(
+                    attempt_id=attempt.id,
+                    status=ProviderAttemptStatus.FAILED,
+                )
+            else:
+                resolve_provider_attempt(
+                    attempt_id=attempt.id,
+                    status=ProviderAttemptStatus.FAILED,
+                )
+
+            return fail_withdrawal(
+                transaction_id=withdrawal.id,
+            )
+
+    raise InvalidProviderResponseError(
+        "Provider returned an unsupported payout status."
+    )
+
 
 
 def process_payout(*, transaction_id):
+    current_status = (
+        Transaction.objects
+        .filter(pk=transaction_id)
+        .values_list("status", flat=True)
+        .first()
+    )
+
+    if current_status in (
+        TransactionStatus.PROCESSING,
+        TransactionStatus.UNKNOWN,
+    ):
+        return reconcile_payout(
+            transaction_id=transaction_id,
+        )
+
     withdrawal, attempt = _prepare_payout(
         transaction_id=transaction_id,
     )
@@ -103,8 +213,6 @@ def process_payout(*, transaction_id):
             )
 
     except ProviderRetryableError as exc:
-        # The provider returned a retryable response.
-        # Record the first attempt and create one retry attempt.
         with transaction.atomic():
             complete_provider_attempt(
                 attempt_id=active_attempt.id,
@@ -118,7 +226,6 @@ def process_payout(*, transaction_id):
 
             active_attempt = retry_attempt
 
-        # Retry exactly once using the same provider reference.
         try:
             provider_result = initiate_payout(
                 provider_reference=withdrawal.provider_reference,
@@ -190,3 +297,4 @@ def process_payout(*, transaction_id):
     raise InvalidProviderResponseError(
         "Provider returned an unsupported payout status."
     )
+

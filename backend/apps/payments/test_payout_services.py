@@ -18,7 +18,12 @@ from apps.payments.models import (
     TransactionStatus,
 )
 from apps.payments.payout_services import process_payout
+from apps.payments.provider_attempt_services import (
+    complete_provider_attempt,
+    create_provider_attempt,
+)
 from apps.payments.services import create_transaction
+from apps.payments.transaction_services import transition_transaction
 from apps.payments.withdrawal_services import (
     initiate_withdrawal,
 )
@@ -101,6 +106,34 @@ class PayoutOrchestrationTests(TransactionTestCase):
         self.assertFalse(replayed)
 
         return Transaction.objects.get(id=response_body["id"])
+    
+    def create_recoverable_withdrawal(self, *, unknown=False):
+        withdrawal = self.create_pending_withdrawal()
+
+        withdrawal = transition_transaction(
+            transaction_id=withdrawal.id,
+            expected_status=TransactionStatus.PENDING,
+            new_status=TransactionStatus.PROCESSING,
+        )
+
+        attempt = create_provider_attempt(
+            transaction_id=withdrawal.id,
+        )
+
+        if unknown:
+            complete_provider_attempt(
+                attempt_id=attempt.id,
+                status=ProviderAttemptStatus.UNKNOWN,
+                error_message="Original payout outcome was unknown.",
+            )
+
+            withdrawal = transition_transaction(
+                transaction_id=withdrawal.id,
+                expected_status=TransactionStatus.PROCESSING,
+                new_status=TransactionStatus.UNKNOWN,
+            )
+
+        return withdrawal, attempt
     
     @patch("apps.payments.payout_services.initiate_payout")
     def test_successful_payout_completes_withdrawal(self, mock_initiate_payout):
@@ -484,3 +517,163 @@ class PayoutOrchestrationTests(TransactionTestCase):
         )
 
         self.assertEqual(mock_initiate_payout.call_count, 2)
+        
+    @patch("apps.payments.payout_services.initiate_payout")
+    @patch("apps.payments.payout_services.get_payout_status")
+    def test_reconciles_processing_withdrawal_after_provider_success(
+        self,
+        mock_get_status,
+        mock_initiate,
+    ):
+        from apps.payments.providers import ProviderResult, ProviderStatus
+
+        withdrawal, attempt = self.create_recoverable_withdrawal()
+
+        mock_get_status.return_value = ProviderResult(
+            status=ProviderStatus.SUCCESS,
+            provider_reference=withdrawal.provider_reference,
+        )
+
+        result = process_payout(transaction_id=withdrawal.id)
+
+        withdrawal.refresh_from_db()
+        attempt.refresh_from_db()
+        hold = Hold.objects.get(transaction=withdrawal)
+
+        self.assertEqual(withdrawal.status, TransactionStatus.COMPLETED)
+        self.assertEqual(attempt.status, ProviderAttemptStatus.SUCCEEDED)
+        self.assertEqual(hold.status, Hold.Status.CAPTURED)
+
+        self.assertEqual(
+            JournalEntry.objects.filter(transaction=withdrawal).count(),
+            1,
+        )
+        self.assertEqual(get_wallet_balance(wallet=self.wallet), 70000)
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            70000,
+        )
+
+        mock_get_status.assert_called_once_with(
+            provider_reference=withdrawal.provider_reference,
+        )
+        mock_initiate.assert_not_called()
+        
+        
+    @patch("apps.payments.payout_services.initiate_payout")
+    @patch("apps.payments.payout_services.get_payout_status")
+    def test_reconciles_unknown_withdrawal_after_provider_success(
+        self,
+        mock_get_status,
+        mock_initiate,
+    ):
+        from apps.payments.providers import ProviderResult, ProviderStatus
+
+        withdrawal, attempt = self.create_recoverable_withdrawal(
+            unknown=True,
+        )
+
+        mock_get_status.return_value = ProviderResult(
+            status=ProviderStatus.SUCCESS,
+            provider_reference=withdrawal.provider_reference,
+        )
+
+        process_payout(transaction_id=withdrawal.id)
+
+        withdrawal.refresh_from_db()
+        attempt.refresh_from_db()
+        hold = Hold.objects.get(transaction=withdrawal)
+
+        self.assertEqual(withdrawal.status, TransactionStatus.COMPLETED)
+        self.assertEqual(attempt.status, ProviderAttemptStatus.SUCCEEDED)
+        self.assertEqual(hold.status, Hold.Status.CAPTURED)
+
+        self.assertEqual(
+            JournalEntry.objects.filter(transaction=withdrawal).count(),
+            1,
+        )
+        self.assertEqual(get_wallet_balance(wallet=self.wallet), 70000)
+
+        mock_get_status.assert_called_once()
+        mock_initiate.assert_not_called()
+        
+        
+    @patch("apps.payments.payout_services.initiate_payout")
+    @patch("apps.payments.payout_services.get_payout_status")
+    def test_reconciles_unknown_withdrawal_after_provider_failure(
+        self,
+        mock_get_status,
+        mock_initiate,
+    ):
+        from apps.payments.providers import ProviderResult, ProviderStatus
+
+        withdrawal, attempt = self.create_recoverable_withdrawal(
+            unknown=True,
+        )
+
+        mock_get_status.return_value = ProviderResult(
+            status=ProviderStatus.FAILED,
+            provider_reference=withdrawal.provider_reference,
+        )
+
+        process_payout(transaction_id=withdrawal.id)
+
+        withdrawal.refresh_from_db()
+        attempt.refresh_from_db()
+        hold = Hold.objects.get(transaction=withdrawal)
+
+        self.assertEqual(withdrawal.status, TransactionStatus.FAILED)
+        self.assertEqual(attempt.status, ProviderAttemptStatus.FAILED)
+        self.assertEqual(hold.status, Hold.Status.RELEASED)
+
+        self.assertEqual(
+            JournalEntry.objects.filter(transaction=withdrawal).count(),
+            0,
+        )
+        self.assertEqual(get_wallet_balance(wallet=self.wallet), 100000)
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            100000,
+        )
+
+        mock_get_status.assert_called_once()
+        mock_initiate.assert_not_called()
+        
+    @patch("apps.payments.payout_services.initiate_payout")
+    @patch("apps.payments.payout_services.get_payout_status")
+    def test_reconciliation_failure_keeps_withdrawal_unknown(
+        self,
+        mock_get_status,
+        mock_initiate,
+    ):
+        from apps.payments.providers import ProviderUnavailableError
+
+        withdrawal, attempt = self.create_recoverable_withdrawal()
+
+        mock_get_status.side_effect = ProviderUnavailableError(
+            "Provider is unavailable."
+        )
+
+        with self.assertRaises(ProviderUnavailableError):
+            process_payout(transaction_id=withdrawal.id)
+
+        withdrawal.refresh_from_db()
+        attempt.refresh_from_db()
+        hold = Hold.objects.get(transaction=withdrawal)
+
+        self.assertEqual(withdrawal.status, TransactionStatus.UNKNOWN)
+        self.assertEqual(attempt.status, ProviderAttemptStatus.UNKNOWN)
+        self.assertEqual(hold.status, Hold.Status.ACTIVE)
+
+        self.assertEqual(
+            JournalEntry.objects.filter(transaction=withdrawal).count(),
+            0,
+        )
+        self.assertEqual(get_wallet_balance(wallet=self.wallet), 100000)
+        self.assertEqual(
+            get_wallet_available_balance(wallet=self.wallet),
+            70000,
+        )
+
+        mock_get_status.assert_called_once()
+        mock_initiate.assert_not_called()
