@@ -103,3 +103,20 @@ class AuditEventAppendOnlyTests(TestCase):
 from django.shortcuts import render
 
 # Create your views here.
+
+
+
+
+Six workstreams to completion
+1. Outbox reliability and worker recovery
+   Current focus
+2. Payout processing and recovery
+   Partially implemented
+3. Webhook processing and recovery
+   Partially implemented
+4. Authentication and authorization
+   Partially implemented
+5. Accounting and business workflow verification
+   Needs final audit
+6. Final backend hardening and verification
+   Outstanding

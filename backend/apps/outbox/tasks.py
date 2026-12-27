@@ -7,7 +7,7 @@ from apps.outbox.models import OutboxEvent
 from apps.outbox.services import (
     claim_outbox_event,
     complete_outbox_event,
-    release_outbox_event,
+    schedule_outbox_retry,
 )
 
 logger = logging.getLogger(__name__)
@@ -56,13 +56,17 @@ def process_outbox_event(event_id):
             processing_token=processing_token,
         )
     except Exception as exc:
-        release_outbox_event(
+        schedule_outbox_retry(
             event_id=event.id,
             processing_token=processing_token,
             error=exc,
         )
+        logger.exception(
+            "Outbox event processing failed",
+            extra={"event_id": event.id},
+        )
         raise
-
+    
 @shared_task
 def publish_outbox_events():
     from apps.outbox.services import publish_pending_events

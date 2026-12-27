@@ -96,18 +96,17 @@ class ProcessOutboxEventTests(TestCase):
 
         mock_process_payout.assert_not_called()
         mock_complete.assert_not_called()
-        
-    
-    @patch("apps.payments.payout_services.process_payout")
-    @patch("apps.outbox.tasks.release_outbox_event")
+
+    @patch("apps.outbox.tasks.schedule_outbox_retry")
     @patch("apps.outbox.tasks.complete_outbox_event")
     @patch("apps.outbox.tasks.claim_outbox_event")
-    def test_releases_event_when_processing_fails(
+    @patch("apps.payments.payout_services.process_payout")
+    def test_schedules_retry_when_processing_fails(
         self,
+        mock_process_payout,
         mock_claim,
         mock_complete,
-        mock_release,
-        mock_process_payout,
+        mock_schedule_retry,
     ):
         from uuid import uuid4
 
@@ -119,6 +118,7 @@ class ProcessOutboxEventTests(TestCase):
         )
         processing_token = uuid4()
         mock_claim.return_value = processing_token
+
         mock_process_payout.side_effect = RuntimeError(
             "Simulated processing failure"
         )
@@ -126,26 +126,30 @@ class ProcessOutboxEventTests(TestCase):
         with self.assertRaises(RuntimeError):
             process_outbox_event(event.id)
 
-        mock_release.assert_called_once()
+        mock_schedule_retry.assert_called_once()
 
-        call_kwargs = mock_release.call_args.kwargs
+        call_kwargs = mock_schedule_retry.call_args.kwargs
 
         self.assertEqual(call_kwargs["event_id"], event.id)
-        self.assertEqual(call_kwargs["processing_token"], processing_token)
+        self.assertEqual(
+            call_kwargs["processing_token"],
+            processing_token,
+        )
         self.assertIsInstance(call_kwargs["error"], RuntimeError)
         self.assertEqual(
             str(call_kwargs["error"]),
             "Simulated processing failure",
         )
-        
-    @patch("apps.outbox.tasks.release_outbox_event")
+        mock_complete.assert_not_called()
+
+    @patch("apps.outbox.tasks.schedule_outbox_retry")
     @patch("apps.outbox.tasks.complete_outbox_event")
     @patch("apps.outbox.tasks.claim_outbox_event")
-    def test_rejects_unsupported_event_type(
+    def test_schedules_retry_for_unsupported_event_type(
         self,
         mock_claim,
         mock_complete,
-        mock_release,
+        mock_schedule_retry,
     ):
         from uuid import uuid4
 
@@ -160,4 +164,13 @@ class ProcessOutboxEventTests(TestCase):
             process_outbox_event(event.id)
 
         mock_complete.assert_not_called()
-        mock_release.assert_called_once()
+        mock_schedule_retry.assert_called_once()
+
+        call_kwargs = mock_schedule_retry.call_args.kwargs
+
+        self.assertEqual(call_kwargs["event_id"], event.id)
+        self.assertEqual(
+            call_kwargs["processing_token"],
+            processing_token,
+        )
+        self.assertIsInstance(call_kwargs["error"], ValueError)
