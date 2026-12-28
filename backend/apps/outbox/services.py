@@ -10,6 +10,7 @@ from django.utils import timezone
 
 from apps.outbox.models import OutboxEvent, DeadLetterJob
 
+
 BATCH_SIZE = 100
 PROCESSING_LEASE_DURATION = timedelta(minutes=5)
 
@@ -24,14 +25,17 @@ def dispatch_outbox_event(event_id):
     process_outbox_event.delay(event_id)
 
 
-def _dispatch_and_mark_published(event_id):
-    # Dispatch first. If the broker raises an exception,
-    # published_at remains NULL and the event can be retried.
+def _dispatch_outbox_event(event_id):
+    # Dispatch first. Only record the dispatch if the broker accepts it
+    # and a worker has not already claimed the event.
     dispatch_outbox_event(event_id)
 
     OutboxEvent.objects.filter(
         pk=event_id,
         published_at__isnull=True,
+        processing_started_at__isnull=True,
+        processed_at__isnull=True,
+        dead_lettered_at__isnull=True,
     ).update(published_at=timezone.now())
 
 
@@ -40,6 +44,7 @@ def create_outbox_event(*, event_type, payload):
         event_type=event_type,
         payload=payload,
     )
+
 
 def claim_outbox_event(*, event_id):
     now = timezone.now()
@@ -57,6 +62,7 @@ def claim_outbox_event(*, event_id):
         Q(processing_started_at__isnull=True)
         | Q(processing_started_at__lt=stale_cutoff)
     ).update(
+        published_at=None,
         processing_started_at=now,
         processing_token=processing_token,
         attempts=F("attempts") + 1,
@@ -97,6 +103,7 @@ def release_outbox_event(*, event_id, processing_token, error):
     )
 
     return updated == 1
+
 
 def dead_letter_outbox_event(
     *,
@@ -148,6 +155,7 @@ def dead_letter_outbox_event(
 
         return True
 
+
 def schedule_outbox_retry(*, event_id, processing_token, error):
     now = timezone.now()
 
@@ -161,10 +169,10 @@ def schedule_outbox_retry(*, event_id, processing_token, error):
 
         if event is None:
             return False
-        
+
         if event.first_failed_at is None:
             event.first_failed_at = now
-    
+
         if event.attempts >= MAX_PROCESSING_ATTEMPTS:
             DeadLetterJob.objects.create(
                 event=event,
@@ -223,27 +231,57 @@ def schedule_outbox_retry(*, event_id, processing_token, error):
 
         return True
 
+
+
 def publish_pending_events():
     published_count = 0
     now = timezone.now()
+    stale_cutoff = now - PROCESSING_LEASE_DURATION
 
     with transaction.atomic():
         events = list(
             OutboxEvent.objects
             .select_for_update(skip_locked=True)
             .filter(
-                published_at__isnull=True,
+                processed_at__isnull=True,
+                dead_lettered_at__isnull=True,
             )
             .filter(
                 Q(next_attempt_at__isnull=True)
                 | Q(next_attempt_at__lte=now)
             )
+            .filter(
+                Q(
+                    published_at__isnull=True,
+                    processing_started_at__isnull=True,
+                )
+                | Q(
+                    published_at__lte=stale_cutoff,
+                    processing_started_at__isnull=True,
+                )
+                | Q(
+                    processing_started_at__lt=stale_cutoff,
+                )
+            )
             .order_by("id")[:BATCH_SIZE]
         )
 
         for event in events:
+            if (
+                event.processing_started_at is not None
+                and event.processing_started_at < stale_cutoff
+            ):
+                OutboxEvent.objects.filter(
+                    pk=event.id,
+                    processing_started_at__lt=stale_cutoff,
+                ).update(
+                    processing_started_at=None,
+                    processing_token=None,
+                    published_at=None,
+                )
+
             transaction.on_commit(
-                partial(_dispatch_and_mark_published, event.id)
+                partial(_dispatch_outbox_event, event.id)
             )
             published_count += 1
 

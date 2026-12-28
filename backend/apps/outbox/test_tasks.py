@@ -1,8 +1,14 @@
+from datetime import timedelta
 from unittest.mock import patch
 
 from django.test import TestCase
+from django.utils import timezone
 
 from apps.outbox.models import OutboxEvent
+from apps.outbox.services import (
+    claim_outbox_event,
+    publish_pending_events,
+)
 from apps.outbox.tasks import process_outbox_event
 
 
@@ -174,3 +180,50 @@ class ProcessOutboxEventTests(TestCase):
             processing_token,
         )
         self.assertIsInstance(call_kwargs["error"], ValueError)
+        
+    
+    @patch("apps.payments.payout_services.process_payout")
+    @patch("apps.outbox.services.dispatch_outbox_event")
+    def test_recovers_event_after_worker_lease_expires(
+        self,
+        mock_dispatch,
+        mock_process_payout,
+    ):
+        event = OutboxEvent.objects.create(
+            event_type="payout_requested",
+            payload={
+                "transaction_id": "550e8400-e29b-41d4-a716-446655440000"
+            },
+        )
+
+        # First worker claims the event.
+        processing_token = claim_outbox_event(event_id=event.id)
+
+        self.assertIsNotNone(processing_token)
+
+        # Simulate the worker crashing after claiming the event.
+        OutboxEvent.objects.filter(pk=event.id).update(
+            processing_started_at=timezone.now() - timedelta(minutes=6)
+        )
+
+        # The publisher should recover and redispatch the abandoned event.
+        with self.captureOnCommitCallbacks(execute=True):
+            published_count = publish_pending_events()
+
+        self.assertEqual(published_count, 1)
+        mock_dispatch.assert_called_once_with(event.id)
+
+        # A subsequent worker processes the recovered event.
+        process_outbox_event(event.id)
+
+        mock_process_payout.assert_called_once_with(
+            transaction_id="550e8400-e29b-41d4-a716-446655440000"
+        )
+
+        event.refresh_from_db()
+
+        self.assertIsNotNone(event.processed_at)
+        self.assertIsNone(event.processing_started_at)
+        self.assertIsNone(event.processing_token)
+        self.assertEqual(event.attempts, 2)
+
