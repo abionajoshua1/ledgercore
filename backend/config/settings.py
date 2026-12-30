@@ -10,12 +10,11 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/5.2/ref/settings/
 """
 
+from datetime import timedelta
 from pathlib import Path
 
 import environ
-
-from datetime import timedelta
-
+from kombu import Queue
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -55,6 +54,7 @@ INSTALLED_APPS = [
     "apps.idempotency",
     "apps.outbox.apps.OutboxConfig",
     "apps.audit.apps.AuditConfig",
+    "apps.notifications",
     'rest_framework_simplejwt.token_blacklist',
     
 ]
@@ -155,6 +155,11 @@ AUTH_USER_MODEL = "users.User"
 
 CELERY_BROKER_URL = "redis://127.0.0.1:6379/0"
 CELERY_RESULT_BACKEND = "redis://127.0.0.1:6379/1"
+CELERY_TASK_QUEUES = (
+    Queue("celery"),
+    Queue("payouts"),
+    Queue("notifications"),
+)
 CELERY_BEAT_SCHEDULE = {
     "publish-outbox-events-every-10-seconds": {
         "task": "apps.outbox.tasks.publish_outbox_events",

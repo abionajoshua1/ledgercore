@@ -3,6 +3,7 @@ import random
 import uuid
 from datetime import timedelta
 from functools import partial
+from typing import Any
 
 from django.db import transaction
 from django.db.models import F, Q
@@ -19,10 +20,30 @@ BASE_RETRY_DELAY = 30
 MAX_RETRY_DELAY = 3600
 
 
+
 def dispatch_outbox_event(event_id):
+    from apps.outbox.models import OutboxEvent
     from apps.outbox.tasks import process_outbox_event
 
-    process_outbox_event.delay(event_id)
+    event = OutboxEvent.objects.only("event_type").get(pk=event_id)
+
+    queue_by_event_type = {
+        "payout_requested": "payouts",
+        "transfer_posted": "notifications",
+    }
+
+    queue = queue_by_event_type.get(event.event_type)
+
+    if queue is None:
+        raise ValueError(
+            f"Unsupported outbox event type: {event.event_type}"
+        )
+
+    process_outbox_event.apply_async(
+        args=[event_id],
+        queue=queue,
+    )
+
 
 
 def _dispatch_outbox_event(event_id):
